@@ -1,0 +1,20 @@
+{
+  "name": "aura-sim",
+  "version": "0.2.0",
+  "description": "Runs the Aura firmware on this computer and shows its screen in the browser",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs",
+    "build": "node build.mjs",
+    "test": "node tests/visual-test.mjs",
+    "test:update": "node tests/visual-test.mjs --update"
+  },
+  "license": "GPL-3.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "pngjs": "^7.0.0"
+  }
+}

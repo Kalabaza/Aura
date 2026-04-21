@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aura simulator</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; justify-content: center; align-items: center;
+    padding: 24px; background: #2b3a46; color: #fff; font: 15px/1.4 system-ui, sans-serif;
+    color-scheme: dark; accent-color: #ffc21a; }
+  body:has([name=scale][value="1"]:checked) { --scale: 1; }
+  body:has([name=scale][value="3"]:checked) { --scale: 3; }
+  main { display: flex; flex-wrap: wrap; gap: 32px; justify-content: center; }
+  #screen { display: block; background: #000; touch-action: none; cursor: pointer;
+    width: calc(240px * var(--scale, 2)); height: calc(320px * var(--scale, 2));
+    image-rendering: pixelated; }
+  form { width: 380px; max-width: 100%; display: flex; flex-direction: column; gap: 12px; }
+  .row { display: grid; grid-template-columns: 72px 1fr; align-items: center; min-height: 36px; }
+  select, input[type=time], button { font: inherit; color: inherit; background: #3f515f; border: 0;
+    border-radius: 6px; padding: 0 10px; height: 36px; width: 100%; }
+  button { cursor: pointer; }
+  button:hover, select:hover { background: #4b6070; }
+  :focus-visible, .segments label:has(:focus-visible) { outline: 2px solid #ffc21a; outline-offset: 2px; }
+  .segments { display: flex; gap: 2px; padding: 3px; background: #1d2831; border-radius: 8px; }
+  .segments label { flex: auto; padding: 0 6px; font-size: 14px; line-height: 30px; text-align: center;
+    white-space: nowrap; border-radius: 5px; cursor: pointer; }
+  .segments label:hover { background: #3f515f; }
+  .segments label:has(:checked) { background: #ffc21a; color: #1d2831; }
+  .segments input { position: absolute; opacity: 0; pointer-events: none; }
+  .signal { display: flex; align-items: center; gap: 12px; }
+  .signal input { flex: 1; min-width: 0; margin: 0; }
+  .signal output { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .signal:has(:disabled) { opacity: 0.45; }
+  #wifi { appearance: none; margin: 0; width: 44px; height: 24px; border-radius: 12px; padding: 3px;
+    background: #1d2831; cursor: pointer; }
+  #wifi::before { content: ""; display: block; width: 18px; height: 18px; border-radius: 50%;
+    background: #a9b8c4; transition: translate 0.15s; }
+  #wifi:checked { background: #ffc21a; }
+  #wifi:checked::before { background: #1d2831; translate: 20px; }
+  .log-head { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+  .log-head h2 { flex: 1; margin: 0; font-size: 15px; font-weight: 600; }
+  .log-head button { width: auto; height: 30px; font-size: 14px; }
+  /* Takes the height left beside the screen, and never adds to it */
+  #log { flex: 1 1 0; min-height: 160px; overflow: auto; padding: 6px 0; background: #1d2831;
+    border-radius: 8px; font: 12px/1.5 ui-monospace, Consolas, monospace; scrollbar-width: thin;
+    scrollbar-color: #56697a transparent; }
+  #log div { display: grid; grid-template-columns: 70px 1fr; padding: 3px 12px; overflow-wrap: anywhere;
+    white-space: pre-wrap; }
+  #log time { color: #93a5b3; }
+  #log .bad { color: #ffab9c; }
+  #log .note { color: #93a5b3; }
+  #log a { color: #9fd0ff; }
+  @media (prefers-reduced-motion: reduce) { #wifi::before { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+<canvas id="screen" width="240" height="320" aria-label="Device touch screen"></canvas>
+<form onsubmit="return false">
+  <div class="row"><span id="style-label">Style</span>
+    <div class="segments" id="style" role="radiogroup" aria-labelledby="style-label"></div></div>
+  <div class="row"><label for="weather">Weather</label>
+  <select id="weather">
+    <option value="2 1">Partly cloudy</option><option value="2 0">Partly cloudy, night</option>
+    <option value="0 1">Clear</option><option value="0 0">Clear, night</option>
+    <option value="1 1">Mainly clear</option><option value="3 1">Overcast</option>
+    <option value="45 1">Fog</option><option value="51 1">Drizzle</option>
+    <option value="80 1">Showers</option><option value="63 1">Rain</option>
+    <option value="65 1">Heavy rain</option><option value="66 1">Freezing rain</option>
+    <option value="73 1">Snow</option><option value="86 1">Heavy snow</option>
+    <option value="95 1">Thunderstorm</option><option value="99 1">Storm with hail</option>
+    <option value="live">Live from Open-Meteo</option>
+  </select></div>
+  <div class="row"><label for="time">Clock</label><input id="time" type="time"></div>
+  <div class="row"><label for="wifi">Wi-Fi</label><input id="wifi" type="checkbox" role="switch" checked></div>
+  <div class="row"><label for="rssi">Signal</label>
+    <div class="signal"><input id="rssi" type="range" min="-90" max="-40" value="-45"><output for="rssi"></output></div></div>
+  <div class="row"><span id="scale-label">Zoom</span>
+    <div class="segments" role="radiogroup" aria-labelledby="scale-label">
+      <label><input type="radio" name="scale" value="1">1×</label>
+      <label><input type="radio" name="scale" value="2" checked>2×</label>
+      <label><input type="radio" name="scale" value="3">3×</label>
+    </div></div>
+  <div class="log-head"><h2 id="log-label">Serial log</h2>
+    <button id="clear" type="button">Clear</button><button id="restart" type="button">Restart device</button></div>
+  <div id="log" role="log" aria-labelledby="log-label" tabindex="0"></div>
+</form>
+</main>
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const screen = $('screen');
+const ctx = screen.getContext('2d', { alpha: false });
+let id;
+let abort;
+
+// One at a time: parallel requests can overtake each other, and a late touch after a release sticks
+let sent = Promise.resolve();
+const send = (command) => {
+  sent = sent.then(() => fetch(`/command?id=${id}&c=${encodeURIComponent(command)}`, { method: 'POST' }))
+    .catch(() => {});
+};
+
+// Request URLs are long, so they show without their query and link to the full address
+function print(line, kind = /fail|incomplete|no longer/i.test(line) ? 'bad' : '') {
+  const log = $('log');
+  const atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 8;
+  const time = document.createElement('time');
+  time.textContent = new Date().toTimeString().slice(0, 8);
+  const text = document.createElement('span');
+  text.className = kind;
+  for (const part of line.split(/(https?:\/\/\S+)/)) {
+    if (!/^https?:/.test(part)) { text.append(part); continue; }
+    const link = document.createElement('a');
+    Object.assign(link, { href: part, title: part, target: '_blank', rel: 'noopener' });
+    link.textContent = part.replace(/^https?:\/\//, '').replace(/\?.*/, '?…');
+    text.append(link);
+  }
+  const entry = document.createElement('div');
+  entry.append(time, text);
+  log.append(entry);
+  if (log.childElementCount > 200) log.firstChild.remove();
+  if (atEnd) log.scrollTop = log.scrollHeight; // not while reading older lines
+}
+
+// RGB565 to RGBA, expanding each channel the way the panel does
+function paint(frame) {
+  const [x, y, w, h] = new Uint16Array(frame.slice(0, 8).buffer);
+  const src = new Uint16Array(frame.slice(8).buffer);
+  const image = ctx.createImageData(w, h);
+  const dst = new Uint32Array(image.data.buffer);
+  for (let i = 0; i < src.length; i++) {
+    const p = src[i];
+    const r = p >> 11, g = (p >> 5) & 63, b = p & 31;
+    dst[i] = 0xff000000 | (b << 3 | b >> 2) << 16 | (g << 2 | g >> 4) << 8 | (r << 3 | r >> 2);
+  }
+  ctx.putImageData(image, x, y);
+}
+
+const handlers = {
+  F: paint,
+  B: ([duty]) => { screen.style.filter = `brightness(${duty ? 0.25 + 0.75 * (duty / 255) ** 0.6 : 0})`; },
+  S: (payload) => {
+    const [current, ...names] = new TextDecoder().decode(payload).split('\n');
+    if ($('style').textContent !== names.join('')) { // rebuilding would drop the keyboard focus
+      $('style').replaceChildren(...names.map((name, i) => {
+        const label = document.createElement('label');
+        label.append(Object.assign(document.createElement('input'), { type: 'radio', name: 'style', value: i }), name);
+        return label;
+      }));
+    }
+    $('style').querySelector(`[value="${current}"]`).checked = true;
+  },
+  L: (payload) => print(new TextDecoder().decode(payload)),
+};
+
+function showSignal() {
+  $('rssi').disabled = !$('wifi').checked;
+  document.querySelector('output').value = `${$('rssi').value} dBm`;
+}
+
+function applyControls() {
+  showSignal();
+  if ($('weather').value !== '2 1') send(`weather ${$('weather').value}`);
+  if ($('time').value) setTime();
+  if ($('rssi').value !== '-45') send(`rssi ${$('rssi').value}`);
+  if (!$('wifi').checked) send('wifi 0');
+}
+
+async function connect() {
+  for (;;) {
+    id = Math.random().toString(36).slice(2);
+    abort = new AbortController();
+    try {
+      const response = await fetch(`/screen?id=${id}`, { signal: abort.signal });
+      if (!response.ok) throw new Error(await response.text());
+      applyControls();
+      const reader = response.body.getReader();
+      let buffer = new Uint8Array(0);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const joined = new Uint8Array(buffer.length + value.length);
+        joined.set(buffer);
+        joined.set(value, buffer.length);
+        buffer = joined;
+        while (buffer.length >= 5) {
+          const end = 5 + new DataView(buffer.buffer, buffer.byteOffset).getUint32(1, true);
+          if (buffer.length < end) break;
+          handlers[String.fromCharCode(buffer[0])]?.(buffer.slice(5, end));
+          buffer = buffer.subarray(end);
+        }
+      }
+      print('Device restarted', 'note');
+    } catch (err) {
+      if (err.name !== 'AbortError') print(err.message, 'bad');
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+function touch(event) {
+  const box = screen.getBoundingClientRect();
+  const at = (v, max) => Math.max(1, Math.min(max, Math.round(v * max)));
+  send(`touch ${at((event.clientX - box.left) / box.width, 240)} ${at((event.clientY - box.top) / box.height, 320)}`);
+}
+screen.onpointerdown = (e) => { screen.setPointerCapture(e.pointerId); touch(e); };
+screen.onpointermove = (e) => { if (e.buttons) touch(e); };
+screen.onpointerup = screen.onpointercancel = () => send('release');
+
+function setTime() {
+  const [h, m] = $('time').value.split(':').map(Number);
+  const now = new Date();
+  send(`time ${Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), h, m) / 1000}`);
+}
+$('style').onchange = (e) => send(`style ${e.target.value}`);
+$('weather').onchange = (e) => send(`weather ${e.target.value}`);
+$('time').onchange = () => { if ($('time').value) setTime(); };
+$('rssi').oninput = (e) => { showSignal(); send(`rssi ${e.target.value}`); };
+$('wifi').onchange = (e) => { showSignal(); send(`wifi ${+e.target.checked}`); };
+$('clear').onclick = () => $('log').replaceChildren();
+$('restart').onclick = () => abort.abort();
+connect();
+</script>
+</body>
+</html>

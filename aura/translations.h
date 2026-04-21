@@ -1,42 +1,44 @@
 #ifndef TRANSLATIONS_H
 #define TRANSLATIONS_H
 
-// Language support
+// A new character in any string needs fonts/generate.sh to be run again.
+
+// Order matches LANGUAGE_NAMES and STRINGS below; saved in flash, so only append.
 enum Language
 {
-  LANG_EN = 0,
-  LANG_ES = 1,
-  LANG_DE = 2,
-  LANG_FR = 3,
-  LANG_TR = 4,
-  LANG_SV = 5,
-  LANG_IT = 6
+  LANG_EN,
+  LANG_ES,
+  LANG_DE,
+  LANG_FR,
+  LANG_TR,
+  LANG_SV,
+  LANG_IT,
+  LANG_COUNT
 };
+
+static const char LANGUAGE_NAMES[] =
+    "English\nEspañol\nDeutsch\nFrançais\nTürkçe\nSvenska\nItaliano";
+
+static const char UNIT_NAMES[] = "°C\n°F";
 
 struct LocalizedStrings
 {
-  const char* temp_placeholder;
   const char* feels_like_temp;
-  const char* seven_day_forecast;
-  const char* hourly_forecast;
   const char* today;
   const char* now;
+  const char* hourly;
+  const char* daily;
   const char* am;
   const char* pm;
   const char* noon;
-  const char* invalid_hour;
   const char* day_brightness;
   const char* location;
-  const char* use_fahrenheit;
-  const char* use_24hr;
   const char* save;
   const char* cancel;
   const char* close;
-  const char* location_btn;
   const char* reset_wifi;
   const char* reset;
   const char* change_location;
-  const char* aura_settings;
   const char* city;
   const char* search_results;
   const char* city_placeholder;
@@ -45,426 +47,353 @@ struct LocalizedStrings
   const char* weather_updating;
   const char* reset_confirmation;
   const char* language_label;
-  const char* tab_display;
-  const char* tab_general;
+  const char* settings_pages[5];  // in SettingsPage order
   const char* weekdays[7];
   const char* use_night_mode;
   const char* night_brightness;
-  const char* screen_off;
-  const char* screen_timeout;
+  const char* turn_off_after;  // the summary adds "15 sec" and makes the first letter small
+  const char* never;
   const char* seconds_short;
+  const char* no_weather_data;
+  const char* hint_settings;
+  const char* no_wifi;  // no-data note while offline
+  const char* stale_fmt;  // %s = age of the last good fetch ("3h")
+  const char* kb_go;
+  const char* style;
+  const char* style_names;  // in StyleId order
+  const char* temperature;
+  const char* clock;
+  const char* hours_fmt;  // start and end of the night
+  const char* off;
+  const char* connected;
+  const char* not_connected;
 };
 
-#define DEFAULT_CAPTIVE_SSID "Aura"
-
-static const LocalizedStrings strings_en = {
-    "--°C",
+// clang-format off
+static const LocalizedStrings STRINGS[LANG_COUNT] = {
+  {  // en
     "Feels Like",
-    "SEVEN DAY FORECAST",
-    "HOURLY FORECAST",
     "Today",
     "Now",
+    "Hourly",
+    "Daily",
     "am",
     "pm",
     "Noon",
-    "Invalid hour",
-    "Brightness:",
-    "Location:",
-    "Use °F:",
-    "24hr:",
+    "Brightness",
+    "Location",
     "Save",
     "Cancel",
     "Close",
-    "Location",
     "Reset Wi-Fi",
     "Reset",
     "Change Location",
-    "Aura Settings",
-    "City:",
+    "City",
     "Search Results",
     "e.g. London",
-    "Wi-Fi Configuration:\n\n"
-    "Please connect your\n"
-    "phone or laptop to the\n"
-    "temporary Wi-Fi access\n point " DEFAULT_CAPTIVE_SSID
-    "\n"
-    "to configure.\n\n"
-    "If you don't see a \n"
-    "configuration screen \n"
-    "after connecting,\n"
-    "visit http://192.168.4.1\n"
-    "in your web browser.",
+    "Wi-Fi Configuration:\n\nPlease connect your phone or laptop to the temporary Wi-Fi access point Aura to configure.\n\nIf you don't see a configuration screen after connecting, visit http://192.168.4.1 in your web browser.",
     "Connecting to Wi-Fi...",
     "Updating weather...",
-    "Are you sure you want to reset "
-    "Wi-Fi credentials?\n\n"
-    "You'll need to reconnect to the Wifi SSID " DEFAULT_CAPTIVE_SSID
-    " with your phone or browser to "
-    "reconfigure Wi-Fi credentials.",
-    "Language:",
-    "Display",
-    "General",
+    "Are you sure you want to reset Wi-Fi credentials?\n\nYou'll need to reconnect to the Wifi SSID Aura with your phone or browser to reconfigure Wi-Fi credentials.",
+    "Language",
+    {"Screen", "Night", "Weather", "Look", "Wi-Fi"},
     {"Sun", "Mon", "Tues", "Wed", "Thurs", "Fri", "Sat"},
-    "Dim screen at night",
-    "Night brightness:",
-    "Auto screen off",
-    "Timeout:",
-    "sec"};
-
-static const LocalizedStrings strings_es = {"--°C",
-                                            "Sensación",
-                                            "PRONÓSTICO 7 DÍAS",
-                                            "PRONÓSTICO POR HORAS",
-                                            "Hoy",
-                                            "Ahora",
-                                            "am",
-                                            "pm",
-                                            "Mediodía",
-                                            "Hora inválida",
-                                            "Brillo:",
-                                            "Ubicación:",
-                                            "Usar °F:",
-                                            "24h:",
-                                            "Guardar",
-                                            "Cancelar",
-                                            "Cerrar",
-                                            "Ubicación",
-                                            "Wi-Fi",
-                                            "Restablecer",
-                                            "Cambiar Ubicación",
-                                            "Configuración Aura",
-                                            "Ciudad:",
-                                            "Resultados de Búsqueda",
-                                            "ej. Madrid",
-                                            "Configuración Wi-Fi:\n\n"
-                                            "Conecte su teléfono\n"
-                                            "o portátil al punto de\n"
-                                            "acceso Wi-Fi temporal\n" DEFAULT_CAPTIVE_SSID
-                                            "\n"
-                                            "para configurar.\n\n"
-                                            "Si no ve una pantalla\n"
-                                            "de configuración después\n"
-                                            "de conectarse, visite\n"
-                                            "http://192.168.4.1\n"
-                                            "en su navegador.",
-                                            "Conectando a Wi-Fi...",
-                                            "Actualizando tiempo...",
-                                            "¿Está seguro de que desea\n"
-                                            "restablecer las credenciales\n"
-                                            "Wi-Fi?\n\n"
-                                            "Deberá reconectarse al SSID " DEFAULT_CAPTIVE_SSID
-                                            " con su teléfono o navegador\n"
-                                            "para reconfigurar las\n"
-                                            "credenciales Wi-Fi.",
-                                            "Idioma:",
-                                            "Pantalla",
-                                            "General",
-                                            {"Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"},
-                                            "Pantalla de noche",
-                                            "Brillo nocturno:",
-                                            "Apagado automático",
-                                            "Tiempo de espera:",
-                                            "seg"};
-
-static const LocalizedStrings strings_de = {"--°C",
-                                            "Gefühlt",
-                                            "7-TAGE VORHERSAGE",
-                                            "STÜNDLICHE VORHERSAGE",
-                                            "Heute",
-                                            "Jetzt",
-                                            "",
-                                            "",
-                                            "Mittag",
-                                            "Ungültige Stunde",
-                                            "Helligkeit:",
-                                            "Standort:",
-                                            "°F:",
-                                            "24h:",
-                                            "Speichern",
-                                            "Abbrechen",
-                                            "Schließen",
-                                            "Standort",
-                                            "Wi-Fi",
-                                            "Zurücksetzen",
-                                            "Standort ändern",
-                                            "Aura Einstellungen",
-                                            "Stadt:",
-                                            "Suchergebnisse",
-                                            "z.B. Berlin",
-                                            "Wi-Fi Konfiguration:\n\n"
-                                            "Verbinden Sie Ihr Telefon\n"
-                                            "oder Laptop mit dem\n"
-                                            "temporären Wi-Fi\n"
-                                            "Zugangspunkt " DEFAULT_CAPTIVE_SSID
-                                            "\n"
-                                            "zum Konfigurieren.\n\n"
-                                            "Wenn Sie keinen\n"
-                                            "Konfigurationsbildschirm\n"
-                                            "sehen, besuchen Sie\n"
-                                            "http://192.168.4.1\n"
-                                            "in Ihrem Browser.",
-                                            "Verbindung zum Wi-Fi...",
-                                            "Wetter wird geladen...",
-                                            "Sind Sie sicher, dass Sie\n"
-                                            "die Wi-Fi Zugangsdaten\n"
-                                            "zurücksetzen möchten?\n\n"
-                                            "Sie müssen sich erneut mit\n"
-                                            "der SSID " DEFAULT_CAPTIVE_SSID
-                                            " verbinden, um die\n"
-                                            "Wi-Fi Zugangsdaten\n"
-                                            "neu zu konfigurieren.",
-                                            "Sprache:",
-                                            "Anzeige",
-                                            "Allgemein",
-                                            {"So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"},
-                                            "Nacht-Dimmen",
-                                            "Nachthelligkeit:",
-                                            "Auto Bildschirm-Aus",
-                                            "Zeitüberschreitung:",
-                                            "s"};
-
-static const LocalizedStrings strings_fr = {"--°C",
-                                            "Ressenti",
-                                            "PRÉVISIONS 7 JOURS",
-                                            "PRÉVISIONS HORAIRES",
-                                            "Aujourd'hui",
-                                            "Maintenant",
-                                            "h",
-                                            "h",
-                                            "Midi",
-                                            "Heure invalide",
-                                            "Luminosité:",
-                                            "Lieu:",
-                                            "Utiliser °F:",
-                                            "24h:",
-                                            "Sauvegarder",
-                                            "Annuler",
-                                            "Fermer",
-                                            "Lieu",
-                                            "Wi-Fi",
-                                            "Réinitialiser",
-                                            "Changer de lieu",
-                                            "Paramètres Aura",
-                                            "Ville:",
-                                            "Résultats de recherche",
-                                            "ex. Paris",
-                                            "Configuration Wi-Fi:\n\n"
-                                            "Connectez votre téléphone\n"
-                                            "ou ordinateur portable au\n"
-                                            "point d'accès Wi-Fi\n"
-                                            "temporaire " DEFAULT_CAPTIVE_SSID
-                                            "\n"
-                                            "pour configurer.\n\n"
-                                            "Si vous ne voyez pas\n"
-                                            "d'écran de configuration\n"
-                                            "après connexion, visitez\n"
-                                            "http://192.168.4.1\n"
-                                            "dans votre navigateur.",
-                                            "Connexion au Wi-Fi...",
-                                            "Météo en cours...",
-                                            "Êtes-vous sûr de vouloir\n"
-                                            "réinitialiser les\n"
-                                            "identifiants Wi-Fi?\n\n"
-                                            "Vous devrez vous reconnecter\n"
-                                            "au SSID " DEFAULT_CAPTIVE_SSID
-                                            " avec votre téléphone ou\n"
-                                            "navigateur pour reconfigurer\n"
-                                            "les identifiants Wi-Fi.",
-                                            "Langue:",
-                                            "Affichage",
-                                            "Général",
-                                            {"Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"},
-                                            "Nuit écrant",
-                                            "Luminosité nocturne:",
-                                            "Extinction auto de l'écran",
-                                            "Délai d'attente:",
-                                            "s"};
-
-static const LocalizedStrings strings_tr = {"--°C",
-                                            "Hissedilen",
-                                            "YEDI GÜNLÜK TAHMIN",
-                                            "SAATLIK TAHMIN",
-                                            "Bugün",
-                                            "Simdi",
-                                            "öö",
-                                            "ös",
-                                            "Öğle",
-                                            "Geçersiz saat",
-                                            "Parlaklik:",
-                                            "Konum:",
-                                            "°F Kullan:",
-                                            "24 Saat:",
-                                            "Kaydet",
-                                            "İptal",
-                                            "Kapat",
-                                            "Konum",
-                                            "Wi-Fi Sifirla",
-                                            "Sifirla",
-                                            "Konumu Değiştir",
-                                            "Aura Ayarlari",
-                                            "Şehir:",
-                                            "Arama Sonuçları",
-                                            "örn. Londra",
-                                            "Wi-Fi Yapilandirmasi:\n\n"
-                                            "Lütfen telefonunuzu veya\n"
-                                            "bilgisayarinizi geçici Wi-Fi\n"
-                                            "erişim noktasina bağlayin " DEFAULT_CAPTIVE_SSID
-                                            "\n"
-                                            "yapilandirmak için.\n\n"
-                                            "Bağlandiktan sonra bir\n"
-                                            "yapilandirma ekrani görmezseniz,\n"
-                                            "web tarayicinizda\n"
-                                            "http://192.168.4.1 adresine gidin.",
-                                            "Wi-Fi'ye baglaniliyor...",
-                                            "Hava durumu yükleniyor...",
-                                            "Wi-Fi kimlik bilgilerini sifirlamak\n"
-                                            "istediğinizden emin misiniz?\n\n"
-                                            "Wi-Fi kimlik bilgilerini yeniden\n"
-                                            "yapilandirmak için telefonunuz veya\n"
-                                            "tarayiciniz ile " DEFAULT_CAPTIVE_SSID
-                                            " SSID'sine tekrar bağlanmaniz\n"
-                                            "gerekecek.",
-                                            "Dil:",
-                                            "Ekran",
-                                            "Genel",
-                                            {"Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"},
-                                            "Gece kısık",
-                                            "Gece parlaklığı:",
-                                            "Otomatik ekran kapatma",
-                                            "Zaman aşımı:",
-                                            "sn"};
-
-static const LocalizedStrings strings_sv = {"--°C",
-                                            "Känns som",
-                                            "7-DAGARS PROGNOS",
-                                            "TIMPROGNOS",
-                                            "Idag",
-                                            "Nu",
-                                            "",
-                                            "",
-                                            "Middag",
-                                            "Ogiltig timme",
-                                            "Ljusstyrka:",
-                                            "Plats:",
-                                            "Använd °F:",
-                                            "24h:",
-                                            "Spara",
-                                            "Avbryt",
-                                            "Stäng",
-                                            "Plats",
-                                            "Aterställ Wi-Fi",
-                                            "Aterställ",
-                                            "Andra plats",
-                                            "Aura-inställningar",
-                                            "Stad:",
-                                            "Sökresultat",
-                                            "t.ex. Stockholm",
-                                            "Wi-Fi-konfiguration:\n\n"
-                                            "Anslut din telefon\n"
-                                            "eller laptop till den\n"
-                                            "tillfälliga Wi-Fi-\n"
-                                            "atkomstpunkten " DEFAULT_CAPTIVE_SSID
-                                            "\n"
-                                            "för att konfigurera.\n\n"
-                                            "Om du inte ser en\n"
-                                            "konfigurationsskärm\n"
-                                            "efter anslutning, besök\n"
-                                            "http://192.168.4.1\n"
-                                            "i din webbläsare.",
-                                            "Ansluter till Wi-Fi...",
-                                            "Ar du säker pa att du vill\n"
-                                            "aterställa Wi-Fi-\n"
-                                            "autentiseringsuppgifter?\n\n"
-                                            "Du maste ateransluta till\n"
-                                            "SSID " DEFAULT_CAPTIVE_SSID
-                                            " med din telefon eller\n"
-                                            "webbläsare för att\n"
-                                            "omkonfigurera Wi-Fi-\n"
-                                            "autentiseringsuppgifter.",
-                                            "Uppdaterar väder...",
-                                            "Sprak:",
-                                            "Visning",
-                                            "Allmänt",
-                                            {"Sön", "Man", "Tis", "Ons", "Tor", "Fre", "Lör"},
-                                            "Nattdämpning",
-                                            "Nattljusstyrka:",
-                                            "Auto skärmavstängning",
-                                            "Timeout:",
-                                            "s"};
-
-static const LocalizedStrings strings_it = {
-    "--°C",
+    "Dim at night",
+    "Night brightness",
+    "Turn off after",
+    "Never",
+    "sec",
+    "No weather data, retrying",
+    "Tap the top for settings",
+    "No Wi-Fi. Tap for settings",
+    "Updated %s ago",
+    "Go",
+    "Style",
+    "Sky\nAlmanac\nGauge\nPixel town\nHills",
+    "Temperature",
+    "Clock",
+    "%s to %s",
+    "Off",
+    "Connected",
+    "No connection",
+  },
+  {  // es
+    "Sensación",
+    "Hoy",
+    "Ahora",
+    "Por horas",
+    "Por días",
+    "am",
+    "pm",
+    "Mediodía",
+    "Brillo",
+    "Ubicación",
+    "Guardar",
+    "Cancelar",
+    "Cerrar",
+    "Reset Wi-Fi",
+    "Restablecer",
+    "Cambiar Ubicación",
+    "Ciudad",
+    "Resultados de Búsqueda",
+    "ej. Madrid",
+    "Configuración Wi-Fi:\n\nConecte su teléfono o portátil al punto de acceso Wi-Fi temporal Aura para configurar.\n\nSi no ve una pantalla de configuración después de conectarse, visite http://192.168.4.1 en su navegador.",
+    "Conectando a Wi-Fi...",
+    "Actualizando tiempo...",
+    "¿Está seguro de que desea restablecer las credenciales Wi-Fi?\n\nDeberá reconectarse al SSID Aura con su teléfono o navegador para reconfigurar las credenciales Wi-Fi.",
+    "Idioma",
+    {"Pantalla", "Noche", "Tiempo", "Aspecto", "Wi-Fi"},
+    {"Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"},
+    "Pantalla de noche",
+    "Brillo nocturno",
+    "Apagar tras",
+    "Nunca",
+    "seg",
+    "Sin datos, reintentando",
+    "Toca arriba para ajustes",
+    "Sin Wi-Fi. Toca para ajustes",
+    "Datos de hace %s",
+    "Ir",
+    "Estilo",
+    "Cielo\nAlmanaque\nMedidor\nPíxeles\nColinas",
+    "Temperatura",
+    "Reloj",
+    "%s a %s",
+    "Desactivado",
+    "Conectado",
+    "Sin conexión",
+  },
+  {  // de
+    "Gefühlt",
+    "Heute",
+    "Jetzt",
+    "Stündlich",
+    "Täglich",
+    "AM",
+    "PM",
+    "Mittag",
+    "Helligkeit",
+    "Standort",
+    "Speichern",
+    "Abbrechen",
+    "Schließen",
+    "Reset Wi-Fi",
+    "Zurücksetzen",
+    "Standort ändern",
+    "Stadt",
+    "Suchergebnisse",
+    "z.B. Berlin",
+    "Wi-Fi Konfiguration:\n\nVerbinden Sie Ihr Telefon oder Laptop mit dem temporären Wi-Fi Zugangspunkt Aura zum Konfigurieren.\n\nWenn Sie keinen Konfigurationsbildschirm sehen, besuchen Sie http://192.168.4.1 in Ihrem Browser.",
+    "Verbindung zum Wi-Fi...",
+    "Wetter wird geladen...",
+    "Sind Sie sicher, dass Sie die Wi-Fi Zugangsdaten zurücksetzen möchten?\n\nSie müssen sich erneut mit der SSID Aura verbinden, um die Wi-Fi Zugangsdaten neu zu konfigurieren.",
+    "Sprache",
+    {"Anzeige", "Nacht", "Wetter", "Stil", "Wi-Fi"},
+    {"So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"},
+    "Nacht-Dimmen",
+    "Nachthelligkeit",
+    "Aus nach",
+    "Nie",
+    "s",
+    "Keine Wetterdaten, neuer Versuch",
+    "Oben tippen: Einstellungen",
+    "Kein Wi-Fi. Tippen für Einstellungen",
+    "Stand vor %s",
+    "Los",
+    "Stil",
+    "Himmel\nAlmanach\nAnzeige\nPixeldorf\nHügel",
+    "Temperatur",
+    "Uhrzeit",
+    "%s bis %s",
+    "Aus",
+    "Verbunden",
+    "Keine Verbindung",
+  },
+  {  // fr
+    "Ressenti",
+    "Aujourd'hui",
+    "Maintenant",
+    "Par heure",
+    "Par jour",
+    "AM",
+    "PM",
+    "Midi",
+    "Luminosité",
+    "Lieu",
+    "Sauvegarder",
+    "Annuler",
+    "Fermer",
+    "Reset Wi-Fi",
+    "Réinitialiser",
+    "Changer de lieu",
+    "Ville",
+    "Résultats de recherche",
+    "ex. Paris",
+    "Configuration Wi-Fi:\n\nConnectez votre téléphone ou ordinateur portable au point d'accès Wi-Fi temporaire Aura pour configurer.\n\nSi vous ne voyez pas d'écran de configuration après connexion, visitez http://192.168.4.1 dans votre navigateur.",
+    "Connexion au Wi-Fi...",
+    "Météo en cours...",
+    "Êtes-vous sûr de vouloir réinitialiser les identifiants Wi-Fi?\n\nVous devrez vous reconnecter au SSID Aura avec votre téléphone ou navigateur pour reconfigurer les identifiants Wi-Fi.",
+    "Langue",
+    {"Écran", "Nuit", "Météo", "Apparence", "Wi-Fi"},
+    {"Dim", "Lun", "Mar", "Mer", "Jeu", "Ven", "Sam"},
+    "Atténuer la nuit",
+    "Luminosité nocturne",
+    "Extinction après",
+    "Jamais",
+    "s",
+    "Pas de météo, nouvel essai",
+    "Touchez le haut: réglages",
+    "Pas de Wi-Fi. Touchez pour régler",
+    "Reçu il y a %s",
+    "OK",
+    "Style",
+    "Ciel\nAlmanach\nCadran\nPixels\nCollines",
+    "Température",
+    "Heure",
+    "%s à %s",
+    "Désactivé",
+    "Connecté",
+    "Pas de connexion",
+  },
+  {  // tr
+    "Hissedilen",
+    "Bugün",
+    "Şimdi",
+    "Saatlik",
+    "Günlük",
+    "öö",
+    "ös",
+    "Öğle",
+    "Parlaklık",
+    "Konum",
+    "Kaydet",
+    "İptal",
+    "Kapat",
+    "Wi-Fi Sıfırla",
+    "Sıfırla",
+    "Konumu Değiştir",
+    "Şehir",
+    "Arama Sonuçları",
+    "örn. Londra",
+    "Wi-Fi Yapılandırması:\n\nLütfen telefonunuzu veya bilgisayarınızı geçici Wi-Fi erişim noktasına bağlayın Aura yapılandırmak için.\n\nBağlandıktan sonra bir yapılandırma ekranı görmezseniz, web tarayıcınızda http://192.168.4.1 adresine gidin.",
+    "Wi-Fi'ye bağlanılıyor...",
+    "Hava durumu yükleniyor...",
+    "Wi-Fi kimlik bilgilerini sıfırlamak istediğinizden emin misiniz?\n\nWi-Fi kimlik bilgilerini yeniden yapılandırmak için telefonunuz veya tarayıcınız ile Aura SSID'sine tekrar bağlanmanız gerekecek.",
+    "Dil",
+    {"Ekran", "Gece", "Hava", "Görünüm", "Wi-Fi"},
+    {"Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"},
+    "Gece kısık",
+    "Gece parlaklığı",
+    "Kapanma",
+    "Asla",
+    "sn",
+    "Veri yok, tekrar deneniyor",
+    "Ayarlar için üste dokunun",
+    "Wi-Fi yok. Ayarlar için dokunun",
+    "%s önce alındı",
+    "Ara",
+    "Stil",
+    "Gökyüzü\nAlmanak\nGösterge\nPiksel\nTepeler",
+    "Sıcaklık",
+    "Saat",
+    "%s - %s",
+    "Kapalı",
+    "Bağlı",
+    "Bağlantı yok",
+  },
+  {  // sv
+    "Känns som",
+    "Idag",
+    "Nu",
+    "Per timme",
+    "Per dag",
+    "AM",
+    "PM",
+    "Middag",
+    "Ljusstyrka",
+    "Plats",
+    "Spara",
+    "Avbryt",
+    "Stäng",
+    "Återställ Wi-Fi",
+    "Återställ",
+    "Ändra plats",
+    "Stad",
+    "Sökresultat",
+    "t.ex. Stockholm",
+    "Wi-Fi-konfiguration:\n\nAnslut din telefon eller laptop till den tillfälliga Wi-Fi-åtkomstpunkten Aura för att konfigurera.\n\nOm du inte ser en konfigurationsskärm efter anslutning, besök http://192.168.4.1 i din webbläsare.",
+    "Ansluter till Wi-Fi...",
+    "Uppdaterar väder...",
+    "Vill du verkligen återställa Wi-Fi-uppgifter?\n\nDu måste återansluta till SSID Aura med din telefon eller webbläsare för att omkonfigurera Wi-Fi-uppgifter.",
+    "Språk",
+    {"Skärm", "Natt", "Väder", "Utseende", "Wi-Fi"},
+    {"Sön", "Mån", "Tis", "Ons", "Tor", "Fre", "Lör"},
+    "Nattdämpning",
+    "Nattljusstyrka",
+    "Släck efter",
+    "Aldrig",
+    "s",
+    "Ingen väderdata, försöker igen",
+    "Tryck upptill: inställningar",
+    "Inget Wi-Fi. Tryck för inställningar",
+    "%s gammal data",
+    "Sök",
+    "Stil",
+    "Himmel\nAlmanacka\nMätare\nPixelby\nKullar",
+    "Temperatur",
+    "Klocka",
+    "%s till %s",
+    "Av",
+    "Ansluten",
+    "Ingen anslutning",
+  },
+  {  // it
     "Percepita",
-    "PREVISIONI A 7 GIORNI",
-    "PREVISIONI ORARIE",
     "Oggi",
     "Ora",
+    "Ogni ora",
+    "Ogni giorno",
     "am",
     "pm",
     "Mezzog.",
-    "Ora non valida",
-    "Luminosità:",
-    "Posizione:",
-    "Utilizzo °F:",
-    "24hr:",
+    "Luminosità",
+    "Posizione",
     "Salva",
     "Cancellare",
-    "Close",
-    "Posizione",
+    "Chiudi",
     "Resetta Wi-Fi",
     "Reset",
     "Cambia posizione",
-    "Impostazioni aura",
-    "Città:",
+    "Città",
     "Risultati di ricerca",
     "e.s. Londra",
-    "Configurazione Wi-Fi:\n\n"
-    "Per favore collega il tuo\n"
-    "smartphone o laptop\n"
-    "al Wi-Fi temporaneo\n " DEFAULT_CAPTIVE_SSID
-    "\n"
-    "per configurare la rete.\n\n"
-    "Se non vedi la \n"
-    "Schermata di configurazione \n"
-    "dopo il collegamento,\n"
-    "visita http://192.168.4.1\n"
-    "sul tuo web browser.",
+    "Configurazione Wi-Fi:\n\nPer favore collega il tuo smartphone o laptop al Wi-Fi temporaneo Aura per configurare la rete.\n\nSe non vedi la Schermata di configurazione dopo il collegamento, visita http://192.168.4.1 sul tuo web browser.",
     "Connessione Wi-Fi...",
     "Aggiornamento meteo...",
-    "Sei sicuro di voler ripristinare "
-    "le credenzili Wi-Fi ?\n\n"
-    "Dovrai riconnetterti al WiFi con SSID " DEFAULT_CAPTIVE_SSID
-    "con il tuo telefono o browser a "
-    "riconfigurare le credenziali Wi-Fi.",
-    "Lingua:",
-    "Schermo",
-    "Generale",
+    "Sei sicuro di voler ripristinare le credenziali Wi-Fi?\n\nDovrai riconnetterti al WiFi con SSID Aura con il tuo telefono o browser a riconfigurare le credenziali Wi-Fi.",
+    "Lingua",
+    {"Schermo", "Notte", "Meteo", "Aspetto", "Wi-Fi"},
     {"Dom", "Lun", "Mar", "Mer", "Gio", "Ven", "Sab"},
     "Schermo notte",
-    "Luminosità notturna:",
-    "Spegnimento auto dello schermo",
-    "Timeout:",
-    "s"};
+    "Luminosità notturna",
+    "Spegni dopo",
+    "Mai",
+    "s",
+    "Nessun dato meteo, riprovo",
+    "Tocca in alto: impostazioni",
+    "Niente Wi-Fi. Tocca per impostazioni",
+    "Dati di %s fa",
+    "Vai",
+    "Stile",
+    "Cielo\nAlmanacco\nQuadrante\nPixel\nColline",
+    "Temperatura",
+    "Orologio",
+    "%s - %s",
+    "Disattivato",
+    "Connesso",
+    "Nessuna connessione",
+  },
+};
+// clang-format on
 
-static const LocalizedStrings* get_strings(Language current_language)
-{
-  switch (current_language)
-  {
-    case LANG_ES:
-      return &strings_es;
-    case LANG_DE:
-      return &strings_de;
-    case LANG_FR:
-      return &strings_fr;
-    case LANG_TR:
-      return &strings_tr;
-    case LANG_SV:
-      return &strings_sv;
-    case LANG_IT:
-      return &strings_it;
-    default:
-      return &strings_en;
-  }
-}
-
-#endif  // TRANSLATIONS_H
+#endif

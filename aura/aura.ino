@@ -1,16 +1,17 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
-#include <FS.h>
 #include <HTTPClient.h>
 #include <Preferences.h>
 #include <TFT_eSPI.h>
 #include <WiFiManager.h>
 #include <XPT2046_Touchscreen.h>
+#include <esp_system.h>
 #include <lvgl.h>
 #include <time.h>
 
-#include "esp_system.h"
 #include "translations.h"
+
+// The simulator (aura-sim/host) compiles this file as plain C++, so declare functions before use.
 
 #define XPT2046_IRQ 36   // T_IRQ
 #define XPT2046_MOSI 32  // T_DIN
@@ -27,943 +28,2063 @@
 #define LOCATION_DEFAULT "London"
 #define DEFAULT_CAPTIVE_SSID "Aura"
 #define WEATHER_UPDATE_INTERVAL 600000UL  // 10 minutes
-#define SCREEN_UPDATE_INTERVAL 1000UL     // 1 second
+#define WEATHER_RETRY_INTERVAL 60000UL    // after a failed fetch
+#define WEATHER_STALE_MS 1800000UL        // show the data's age after 30 minutes
+#define SETTINGS_TIMEOUT_MS 30000UL
+#define HINT_MS 6000
+#define WAKE_IGNORE_MS 500
 
 // Night mode starts at 8pm and ends at 6am
 #define NIGHT_MODE_START_HOUR 20
 #define NIGHT_MODE_END_HOUR 6
 
-// Allowed screen timeout values in seconds
-const uint16_t SCREEN_TIMEOUTS[] = {5, 10, 15, 30, 60};
+static const uint16_t SCREEN_TIMEOUTS[] = {0, 5, 10, 15, 30, 60};  // seconds, 0 is never
+static const int NUM_TIMEOUTS = sizeof(SCREEN_TIMEOUTS) / sizeof(SCREEN_TIMEOUTS[0]);
 
-LV_FONT_DECLARE(lv_font_montserrat_latin_12);
-LV_FONT_DECLARE(lv_font_montserrat_latin_14);
-LV_FONT_DECLARE(lv_font_montserrat_latin_16);
-LV_FONT_DECLARE(lv_font_montserrat_latin_20);
-LV_FONT_DECLARE(lv_font_montserrat_latin_42);
+// ---------------------------------------------------------------- state
 
-static Language current_language = LANG_EN;
+static SPIClass touchscreenSPI(VSPI);
+static XPT2046_Touchscreen touchscreen(XPT2046_CS, XPT2046_IRQ);
+static TFT_eSPI tft;
+static uint32_t draw_bufs[2][DRAW_BUF_SIZE / 4];  // one is drawn while the other is sent
 
-// Font selection based on language
-const lv_font_t* get_font_12() { return &lv_font_montserrat_latin_12; }
-
-const lv_font_t* get_font_14() { return &lv_font_montserrat_latin_14; }
-
-const lv_font_t* get_font_16() { return &lv_font_montserrat_latin_16; }
-
-const lv_font_t* get_font_20() { return &lv_font_montserrat_latin_20; }
-
-const lv_font_t* get_font_42() { return &lv_font_montserrat_latin_42; }
-
-SPIClass touchscreenSPI = SPIClass(VSPI);
-XPT2046_Touchscreen touchscreen(XPT2046_CS, XPT2046_IRQ);
-uint32_t draw_buf[DRAW_BUF_SIZE / 4];
-int x, y, z;
-
-// Preferences
 static Preferences prefs;
 static bool use_fahrenheit = false;
 static bool use_24_hour = false;
 static bool use_night_mode = false;
-static char latitude[16] = LATITUDE_DEFAULT;
-static char longitude[16] = LONGITUDE_DEFAULT;
-static String location = String(LOCATION_DEFAULT);
-static char dd_opts[512];
-static DynamicJsonDocument geoDoc(8 * 1024);
-static JsonArray geoResults;
 static bool use_screen_off = false;
-static uint16_t screenOffTimeout =
-    SCREEN_TIMEOUTS[sizeof(SCREEN_TIMEOUTS) / sizeof(SCREEN_TIMEOUTS[0]) / 2];
+static uint32_t day_brightness = 255;
+static uint32_t night_brightness = 64;
+static uint32_t screen_off_timeout = SCREEN_TIMEOUTS[NUM_TIMEOUTS / 2];
+static Language current_language = LANG_EN;
+static uint32_t style_id = 0;
+static char latitude[16];
+static char longitude[16];
+static String location;
 
-// Night mode variables
 static bool night_mode_active = false;
-static bool temp_screen_wakeup_active = false;
-static lv_timer_t* temp_screen_wakeup_timer = nullptr;
-
-// Screen-off variables
 static bool screen_off_active = false;
-static unsigned long last_interaction_ms = 0;
-static unsigned long ignore_touch_until = 0;
+static uint32_t last_interaction_ms = 0;
+static uint32_t woke_ms = 0;  // when a touch last woke the screen
 
-// UI components
-static lv_obj_t* lbl_today_temp;
-static lv_obj_t* lbl_today_feels_like;
-static lv_obj_t* img_today_icon;
-static lv_obj_t* lbl_forecast;
-static lv_obj_t* box_daily;
-static lv_obj_t* box_hourly;
-static lv_obj_t* lbl_daily_day[7];
-static lv_obj_t* lbl_daily_high[7];
-static lv_obj_t* lbl_daily_low[7];
-static lv_obj_t* img_daily[7];
-static lv_obj_t* lbl_hourly[7];
-static lv_obj_t* lbl_precipitation_probability[7];
-static lv_obj_t* lbl_hourly_temp[7];
-static lv_obj_t* img_hourly[7];
-static lv_obj_t* lbl_loc;
-static lv_obj_t* loc_ta;
-static lv_obj_t* results_dd;
-static lv_obj_t* btn_close_loc;
-static lv_obj_t* btn_close_obj;
-static lv_obj_t* kb;
-static lv_obj_t* settings_win;
-static lv_obj_t* location_win = nullptr;
-static lv_obj_t* unit_switch;
-static lv_obj_t* clock_24hr_switch;
-static lv_obj_t* night_mode_switch;
-static lv_obj_t* language_dropdown;
-static lv_obj_t* lbl_clock;
-static lv_obj_t* screen_off_switch;
-static lv_obj_t* timeout_dropdown;
-static lv_obj_t* wifi_bars[4];
-static lv_obj_t* wifi_container;
-static lv_obj_t* loading_overlay = nullptr;
-static lv_timer_t* spinner_timer = nullptr;
-static int32_t spinner_angle = 0;
-static lv_obj_t* spinner_arc = nullptr;
-
-static const unsigned long SETTINGS_MAX_DISPLAY_MS = 30000UL;  // 30 seconds
-static unsigned long settings_opened_ms = 0;
-static lv_timer_t* settings_timeout_timer = nullptr;
-
-// Weather icons
-LV_IMG_DECLARE(icon_blizzard);
-LV_IMG_DECLARE(icon_blowing_snow);
-LV_IMG_DECLARE(icon_clear_night);
-LV_IMG_DECLARE(icon_cloudy);
-LV_IMG_DECLARE(icon_drizzle);
-LV_IMG_DECLARE(icon_flurries);
-LV_IMG_DECLARE(icon_haze_fog_dust_smoke);
-LV_IMG_DECLARE(icon_heavy_rain);
-LV_IMG_DECLARE(icon_heavy_snow);
-LV_IMG_DECLARE(icon_isolated_scattered_tstorms_day);
-LV_IMG_DECLARE(icon_isolated_scattered_tstorms_night);
-LV_IMG_DECLARE(icon_mostly_clear_night);
-LV_IMG_DECLARE(icon_mostly_cloudy_day);
-LV_IMG_DECLARE(icon_mostly_cloudy_night);
-LV_IMG_DECLARE(icon_mostly_sunny);
-LV_IMG_DECLARE(icon_partly_cloudy);
-LV_IMG_DECLARE(icon_partly_cloudy_night);
-LV_IMG_DECLARE(icon_scattered_showers_day);
-LV_IMG_DECLARE(icon_scattered_showers_night);
-LV_IMG_DECLARE(icon_showers_rain);
-LV_IMG_DECLARE(icon_sleet_hail);
-LV_IMG_DECLARE(icon_snow_showers_snow);
-LV_IMG_DECLARE(icon_strong_tstorms);
-LV_IMG_DECLARE(icon_sunny);
-LV_IMG_DECLARE(icon_tornado);
-LV_IMG_DECLARE(icon_wintry_mix_rain_snow);
-
-// Weather Images
-LV_IMG_DECLARE(image_blizzard);
-LV_IMG_DECLARE(image_blowing_snow);
-LV_IMG_DECLARE(image_clear_night);
-LV_IMG_DECLARE(image_cloudy);
-LV_IMG_DECLARE(image_drizzle);
-LV_IMG_DECLARE(image_flurries);
-LV_IMG_DECLARE(image_haze_fog_dust_smoke);
-LV_IMG_DECLARE(image_heavy_rain);
-LV_IMG_DECLARE(image_heavy_snow);
-LV_IMG_DECLARE(image_isolated_scattered_tstorms_day);
-LV_IMG_DECLARE(image_isolated_scattered_tstorms_night);
-LV_IMG_DECLARE(image_mostly_clear_night);
-LV_IMG_DECLARE(image_mostly_cloudy_day);
-LV_IMG_DECLARE(image_mostly_cloudy_night);
-LV_IMG_DECLARE(image_mostly_sunny);
-LV_IMG_DECLARE(image_partly_cloudy);
-LV_IMG_DECLARE(image_partly_cloudy_night);
-LV_IMG_DECLARE(image_scattered_showers_day);
-LV_IMG_DECLARE(image_scattered_showers_night);
-LV_IMG_DECLARE(image_showers_rain);
-LV_IMG_DECLARE(image_sleet_hail);
-LV_IMG_DECLARE(image_snow_showers_snow);
-LV_IMG_DECLARE(image_strong_tstorms);
-LV_IMG_DECLARE(image_sunny);
-LV_IMG_DECLARE(image_tornado);
-LV_IMG_DECLARE(image_wintry_mix_rain_snow);
-
-void create_ui();
-void fetch_and_update_weather();
-void create_settings_window();
-void show_loading_screen(const char* message);
-void flush_wifi_splashscreen(uint32_t ms = 200);
-static void screen_event_cb(lv_event_t* e);
-static void settings_event_handler(lv_event_t* e);
-const lv_img_dsc_t* choose_image(int wmo_code, int is_day);
-const lv_img_dsc_t* choose_icon(int wmo_code, int is_day);
-
-static void set_button_enabled(lv_obj_t* btn, bool enabled)
+// The last good forecast in Celsius. Units, language and card changes redraw it without a fetch.
+struct ForecastRow
 {
-  if (!btn)
+  uint8_t when;  // weekday (daily) or hour (hourly)
+  uint8_t code;  // WMO weather code
+  bool is_day;
+  float left;  // low (daily) or precipitation probability (hourly)
+  float temp;  // high (daily) or temperature (hourly)
+};
+struct Weather
+{
+  bool valid;
+  float temp;
+  float feels_like;
+  uint8_t code;
+  bool is_day;
+  ForecastRow daily[7];
+  ForecastRow hourly[7];
+};
+static Weather weather;
+static uint32_t last_weather_ok_ms = 0;
+static uint32_t last_fetch_ms = 0;
+static bool weather_failed = false;
+
+enum SettingsPage
+{
+  PAGE_HOME,
+  PAGE_SCREEN,  // from here on in the order of settings_pages in translations.h
+  PAGE_NIGHT,
+  PAGE_WEATHER,
+  PAGE_LOOK,
+  PAGE_WIFI,
+  PAGE_COUNT
+};
+
+// Binding between a slider and the preference it edits
+struct Brightness
+{
+  uint32_t* value;
+  const char* key;
+};
+
+// Weather as the drawings see it
+enum Look
+{
+  LOOK_CLEAR,
+  LOOK_PARTLY,
+  LOOK_CLOUDY,
+  LOOK_FOG,
+  LOOK_RAIN,
+  LOOK_SLEET,
+  LOOK_SNOW,
+  LOOK_STORM
+};
+
+struct Sky
+{
+  Look look;
+  uint8_t level;  // 1 light, 2 normal, 3 heavy
+  bool disc;      // sun or moon showing
+  bool is_day;
+};
+
+// Scenes are lit four ways
+enum Mood
+{
+  MOOD_FAIR,
+  MOOD_GREY,
+  MOOD_STORM,
+  MOOD_NIGHT
+};
+
+// Text built for one draw call
+struct Text
+{
+  char s[40];
+};
+
+// Small icon, two numbers: the forecast as lines of text
+struct Rows
+{
+  int name_x, icon_x, left_x, temp_x, icon_size;
+  int baseline, pitch;  // first text line, distance between lines
+  const lv_font_t* strong;
+  lv_color_t ink, left, temp;
+};
+
+static JsonDocument geo_doc;
+static bool show_hourly = false;
+static bool hint_shows = false;
+static char clock_text[32];
+static char detail_text[40];   // "Feels like", or the age of the data once it is stale
+static int8_t wifi_level = 0;  // 0-4 bars, -1 offline
+
+// Main screen; null while a splash owns the screen
+static lv_obj_t* main_view;
+static lv_obj_t* lbl_note;  // hints and problems, over the forecast
+
+// Splash
+static lv_obj_t* loading_icon;
+
+// The open settings page. The location and reset panels are children of it and die with it.
+static lv_obj_t* settings_panel;
+static lv_obj_t* keyboard;
+static lv_obj_t* location_input;
+static lv_obj_t* results_dropdown;
+static lv_obj_t* btn_save_location;
+
+static const LocalizedStrings& tr() { return STRINGS[current_language]; }
+
+static void apply_backlight();
+static void create_ui();
+static void create_settings(SettingsPage page);
+static void fetch_and_update_weather();
+static void render_weather();
+static void tick_cb(lv_timer_t* timer);
+static void touchscreen_read(lv_indev_t* indev, lv_indev_data_t* data);
+static void update_texts();
+
+// ---------------------------------------------------------------- weather looks
+
+// WMO weather interpretation codes, https://open-meteo.com/en/docs
+static Sky sky_for(int code, bool is_day)
+{
+  switch (code)
+  {
+    case 0:
+      return {LOOK_CLEAR, 0, true, is_day};
+    case 1:  // mainly clear
+      return {LOOK_PARTLY, 1, true, is_day};
+    case 2:  // partly cloudy
+      return {LOOK_PARTLY, 2, true, is_day};
+    case 3:  // overcast
+      return {LOOK_CLOUDY, 3, false, is_day};
+    case 45:
+    case 48:
+      return {LOOK_FOG, 2, false, is_day};
+    case 51:  // drizzle
+    case 53:
+    case 55:
+      return {LOOK_RAIN, 1, false, is_day};
+    case 56:  // freezing drizzle and rain
+    case 57:
+    case 66:
+    case 67:
+      return {LOOK_SLEET, 2, false, is_day};
+    case 61:  // slight rain and showers: the sun or moon still shows
+    case 80:
+    case 81:
+      return {LOOK_RAIN, 2, true, is_day};
+    case 63:
+      return {LOOK_RAIN, 2, false, is_day};
+    case 65:
+    case 82:
+      return {LOOK_RAIN, 3, false, is_day};
+    case 77:  // snow grains
+      return {LOOK_SNOW, 1, false, is_day};
+    case 71:
+    case 73:
+    case 75:
+    case 85:
+      return {LOOK_SNOW, 2, false, is_day};
+    case 86:
+      return {LOOK_SNOW, 3, false, is_day};
+    case 95:
+      return {LOOK_STORM, 2, false, is_day};
+    case 96:  // with hail
+    case 99:
+      return {LOOK_STORM, 3, false, is_day};
+    default:
+      return {LOOK_PARTLY, 2, true, is_day};
+  }
+}
+
+static Sky current_sky = {LOOK_PARTLY, 2, true, true};
+
+static bool is_dark() { return night_mode_active || !current_sky.is_day; }
+
+static Mood mood()
+{
+  if (is_dark())
+    return MOOD_NIGHT;
+  if (current_sky.look == LOOK_STORM)
+    return MOOD_STORM;
+  return current_sky.look <= LOOK_PARTLY ? MOOD_FAIR : MOOD_GREY;
+}
+
+// ---------------------------------------------------------------- styles
+
+// Order matches style_names in translations.h; saved in flash, so only append.
+enum StyleId
+{
+  STYLE_SKY,
+  STYLE_ALMANAC,
+  STYLE_GAUGE,
+  STYLE_PIXEL,
+  STYLE_HILLS,
+  STYLE_COUNT
+};
+
+struct Colors
+{
+  uint32_t bg, ink, dim, control, accent, on_accent, border;
+};
+
+struct Style
+{
+  void (*draw)(lv_layer_t* layer);  // the main screen
+  void (*icon)(lv_layer_t* layer, int x, int y, int size, const Sky& sky);
+  const lv_font_t* font;
+  uint8_t radius;
+  uint8_t toggle_radius;
+  uint8_t border;
+  uint8_t split;     // above: tap for settings. Below: the forecast, its marker first
+  uint8_t status_h;  // height of the area with the clock and the Wi-Fi bars
+  Colors day;
+  Colors dark;
+};
+
+static void draw_sky(lv_layer_t* layer);
+static void draw_almanac(lv_layer_t* layer);
+static void draw_gauge(lv_layer_t* layer);
+static void draw_pixel(lv_layer_t* layer);
+static void draw_hills(lv_layer_t* layer);
+static void shape_icon(lv_layer_t* layer, int x, int y, int size, const Sky& sky);
+static void pixel_icon(lv_layer_t* layer, int x, int y, int size, const Sky& sky);
+
+static const Style STYLES[STYLE_COUNT] = {
+    {draw_sky,
+     shape_icon,
+     &aura_sky_16,
+     10,
+     12,
+     0,
+     136,
+     26,
+     {0xeaf1f8, 0x17324f, 0x56708a, 0xd3e0ec, 0x1f67b5, 0xffffff, 0},
+     {0x111a3c, 0xffffff, 0xa9b6d6, 0x29355f, 0x8fc1f5, 0x0b1233, 0}},
+    {draw_almanac,
+     shape_icon,
+     &aura_almanac_16,
+     0,
+     0,
+     1,
+     137,
+     28,
+     {0xf6f6f3, 0x101010, 0x5c5b57, 0xf6f6f3, 0x101010, 0xf6f6f3, 0x101010},
+     {0x101010, 0xd8d6cf, 0xa09e97, 0x101010, 0xd8d6cf, 0x101010, 0xd8d6cf}},
+    {draw_gauge,
+     shape_icon,
+     &aura_gauge_16,
+     4,
+     4,
+     0,
+     190,
+     38,
+     {0x21262b, 0xf2f5f4, 0xa3afaf, 0x424950, 0xff6a45, 0x1d1410, 0},
+     {0x0c0f11, 0xc9cfcf, 0x8a9494, 0x20272a, 0xd95a3b, 0x140e0b, 0}},
+    {draw_pixel,
+     pixel_icon,
+     &aura_pixel_16,
+     0,
+     0,
+     2,
+     148,
+     26,
+     {0x2b2447, 0xffffff, 0xc9bfe6, 0x4a3f73, 0xffd541, 0x2b2447, 0x120d24},
+     {0x1a1530, 0xffffff, 0xa79dc4, 0x342b55, 0xd9b437, 0x1a1530, 0x0a0716}},
+    {draw_hills,
+     shape_icon,
+     &aura_hills_15,
+     16,
+     12,
+     0,
+     136,
+     28,
+     {0x0f4650, 0xeafaf6, 0xa8d3cd, 0x1f6a70, 0xffd166, 0x0f3a44, 0},
+     {0x130f30, 0xf0e8ff, 0xb3a6d6, 0x2f2659, 0xffd98a, 0x130f30, 0}},
+};
+
+static struct
+{
+  lv_color_t bg, ink, dim, control, accent, on_accent, border;
+} pal;
+static const uint32_t DANGER = 0xc62828;
+
+static lv_style_t st_ground, st_raised, st_accent, st_muted, st_knob, st_knob_on, st_toggle,
+    st_focus, st_pad, st_keys, st_placeholder, st_off;
+
+static void apply_palette()
+{
+  // Restyling repaints the whole screen, so do it only for a new combination
+  static int applied = -1;
+  const int wanted = style_id * 2 + is_dark();
+  if (wanted == applied)
     return;
+  applied = wanted;
 
-  if (enabled)
+  const Style& s = STYLES[style_id];
+  const Colors& c = is_dark() ? s.dark : s.day;
+  pal.bg = lv_color_hex(c.bg);
+  pal.ink = lv_color_hex(c.ink);
+  pal.dim = lv_color_hex(c.dim);
+  pal.control = lv_color_hex(c.control);
+  pal.accent = lv_color_hex(c.accent);
+  pal.on_accent = lv_color_hex(c.on_accent);
+  pal.border = lv_color_hex(c.border);
+  const lv_color_t off = lv_color_mix(pal.ink, pal.bg, 110);
+
+  lv_style_set_bg_color(&st_ground, pal.bg);
+  lv_style_set_text_color(&st_ground, pal.ink);
+  lv_style_set_text_font(&st_ground, s.font);
+  lv_style_set_bg_color(&st_raised, pal.control);
+  lv_style_set_text_color(&st_raised, pal.ink);
+  lv_style_set_radius(&st_raised, s.radius);
+  lv_style_set_border_width(&st_raised, s.border);
+  lv_style_set_border_color(&st_raised, pal.border);
+  lv_style_set_bg_color(&st_accent, pal.accent);
+  lv_style_set_radius(&st_accent, s.radius);
+  lv_style_set_text_color(&st_accent, pal.on_accent);
+  lv_style_set_bg_color(&st_muted, off);
+  lv_style_set_text_color(&st_off, off);
+  lv_style_set_bg_color(&st_knob, pal.dim);
+  lv_style_set_bg_color(&st_knob_on, pal.on_accent);
+  lv_style_set_radius(&st_toggle, s.toggle_radius);
+  lv_style_set_border_color(&st_focus, pal.accent);
+  lv_style_set_text_color(&st_placeholder, pal.dim);
+  lv_obj_report_style_change(NULL);
+}
+
+// ---------------------------------------------------------------- theme
+
+// The widget look: flat, with each style's colors, corners and border. Styles are shared, so a
+// palette change recolors every widget at once and no widget carries its own copies.
+static void theme_apply_cb(lv_theme_t* theme, lv_obj_t* obj)
+{
+  (void)theme;
+  const lv_style_selector_t checked_part = LV_PART_INDICATOR | LV_STATE_CHECKED;
+  if (lv_obj_get_parent(obj) == NULL)
   {
-    lv_obj_clear_state(btn, LV_STATE_DISABLED);
-    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(btn, lv_palette_main(LV_PALETTE_GREEN),
-                              LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_color(btn, lv_palette_darken(LV_PALETTE_GREEN, 1),
-                              LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_add_style(obj, &st_ground, 0);
   }
-  else
+  else if (lv_obj_check_type(obj, &lv_button_class))
   {
-    lv_obj_add_state(btn, LV_STATE_DISABLED);
-    lv_obj_clear_flag(btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_color(btn, lv_palette_main(LV_PALETTE_GREY),
-                              LV_PART_MAIN | LV_STATE_DISABLED);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DISABLED);
+    lv_obj_add_style(obj, &st_raised, 0);
+    lv_obj_add_style(obj, &st_accent, LV_STATE_CHECKED);
+    lv_obj_add_style(obj, &st_accent, LV_STATE_PRESSED);
+    lv_obj_add_style(obj, &st_raised, LV_STATE_DISABLED);
+    lv_obj_add_style(obj, &st_off, LV_STATE_DISABLED);
+  }
+  else if (lv_obj_check_type(obj, &lv_switch_class))
+  {
+    lv_obj_add_style(obj, &st_raised, 0);
+    lv_obj_add_style(obj, &st_accent, checked_part);
+    lv_obj_add_style(obj, &st_knob, LV_PART_KNOB);
+    lv_obj_add_style(obj, &st_knob_on, LV_PART_KNOB | LV_STATE_CHECKED);
+    for (lv_part_t part : {LV_PART_MAIN, LV_PART_INDICATOR, LV_PART_KNOB})
+      lv_obj_add_style(obj, &st_toggle, part);
+  }
+  else if (lv_obj_check_type(obj, &lv_slider_class))
+  {
+    lv_obj_add_style(obj, &st_raised, 0);
+    lv_obj_add_style(obj, &st_accent, LV_PART_INDICATOR);
+    lv_obj_add_style(obj, &st_muted, LV_PART_INDICATOR | LV_STATE_DISABLED);
+    lv_obj_add_style(obj, &st_accent, LV_PART_KNOB);
+    lv_obj_add_style(obj, &st_muted, LV_PART_KNOB | LV_STATE_DISABLED);
+    for (lv_part_t part : {LV_PART_MAIN, LV_PART_INDICATOR, LV_PART_KNOB})
+      lv_obj_add_style(obj, &st_toggle, part);
+  }
+  else if (lv_obj_check_type(obj, &lv_dropdown_class))
+  {
+    lv_obj_add_style(obj, &st_raised, 0);
+    lv_obj_add_style(obj, &st_pad, 0);
+    lv_obj_add_style(obj, &st_off, LV_STATE_DISABLED);
+  }
+  else if (lv_obj_check_type(obj, &lv_dropdownlist_class))
+  {
+    lv_obj_add_style(obj, &st_raised, 0);
+    lv_obj_add_style(obj, &st_pad, 0);
+    lv_obj_add_style(obj, &st_accent, LV_PART_SELECTED | LV_STATE_CHECKED);
+    lv_obj_add_style(obj, &st_accent, LV_PART_SELECTED | LV_STATE_PRESSED);
+  }
+  else if (lv_obj_check_type(obj, &lv_textarea_class))
+  {
+    lv_obj_add_style(obj, &st_raised, 0);
+    lv_obj_add_style(obj, &st_pad, 0);
+    lv_obj_set_style_border_width(obj, 2, 0);  // always there, so focus does not move the text
+    lv_obj_set_style_pad_ver(obj, 7, 0);
+    lv_obj_add_style(obj, &st_focus, LV_STATE_FOCUSED);
+    lv_obj_add_style(obj, &st_placeholder, LV_PART_TEXTAREA_PLACEHOLDER);
+    lv_obj_add_style(obj, &st_focus, LV_PART_CURSOR | LV_STATE_FOCUSED);
+    lv_obj_set_style_border_width(obj, 2, LV_PART_CURSOR);
+    lv_obj_set_style_border_side(obj, LV_BORDER_SIDE_LEFT, LV_PART_CURSOR);
+    lv_obj_set_style_border_opa(obj, LV_OPA_TRANSP, LV_PART_CURSOR);
+    lv_obj_set_style_anim_duration(obj, 400, LV_PART_CURSOR);
+    if (!STYLES[style_id].border)
+      lv_obj_set_style_border_opa(obj, LV_OPA_TRANSP, 0);
+  }
+  else if (lv_obj_check_type(obj, &lv_keyboard_class))
+  {
+    lv_obj_add_style(obj, &st_ground, 0);
+    lv_obj_add_style(obj, &st_keys, 0);
+    lv_obj_add_style(obj, &st_raised, LV_PART_ITEMS);
+    lv_obj_add_style(obj, &st_accent, LV_PART_ITEMS | LV_STATE_CHECKED);
+    lv_obj_add_style(obj, &st_accent, LV_PART_ITEMS | LV_STATE_PRESSED);
   }
 }
 
-// Screen dimming functions
-bool night_mode_should_be_active();
-void update_screen_behavior();
-void handle_temp_screen_wakeup_timeout(lv_timer_t* timer);
-
-int day_of_week(int y, int m, int d)
+static void init_theme(lv_display_t* disp)
 {
-  static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
-  if (m < 3)
-    y -= 1;
-  return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+  lv_style_t* const styles[] = {&st_ground, &st_raised,  &st_accent,      &st_muted,
+                                &st_knob,   &st_knob_on, &st_toggle,      &st_focus,
+                                &st_pad,    &st_keys,    &st_placeholder, &st_off};
+  for (lv_style_t* s : styles) lv_style_init(s);
+  lv_style_t* const filled[] = {&st_ground, &st_raised, &st_accent,
+                                &st_muted,  &st_knob,   &st_knob_on};
+  for (lv_style_t* s : filled) lv_style_set_bg_opa(s, LV_OPA_COVER);
+
+  lv_style_set_pad_all(&st_knob, -3);
+  lv_style_set_border_opa(&st_focus, LV_OPA_COVER);
+  lv_style_set_pad_hor(&st_pad, 10);
+  lv_style_set_pad_ver(&st_pad, 9);
+  lv_style_set_pad_all(&st_keys, 3);
+  lv_style_set_pad_gap(&st_keys, 3);
+  apply_palette();
+
+  lv_theme_t* theme = lv_theme_create();
+  lv_theme_set_apply_cb(theme, theme_apply_cb);
+  lv_display_set_theme(disp, theme);
 }
 
-String hour_of_day(int hour)
+// ---------------------------------------------------------------- drawing
+
+static lv_color_t hex(uint32_t c) { return lv_color_hex(c); }
+
+// LVGL queues a task for every shape, even one outside the strip it is drawing, and there are ten
+// strips to a screen. Skipping those is most of the cost of drawing a small area.
+static bool on_strip(const lv_layer_t* layer, const lv_area_t& area)
 {
-  const LocalizedStrings* strings = get_strings(current_language);
-  if (hour < 0 || hour > 23)
-    return String(strings->invalid_hour);
-
-  if (use_24_hour)
-  {
-    if (hour < 10)
-      return String("0") + String(hour);
-    else
-      return String(hour);
-  }
-  else
-  {
-    if (hour == 0)
-      return String("12") + strings->am;
-    if (hour == 12)
-      return String(strings->noon);
-
-    bool isMorning = (hour < 12);
-    String suffix = isMorning ? strings->am : strings->pm;
-
-    int displayHour = hour % 12;
-
-    return String(displayHour) + suffix;
-  }
+  return lv_area_is_on(&area, &layer->_clip_area);
 }
 
-String urlencode(const String& str)
+// A box, or a vertical blend when the two colors differ
+static void draw_box(lv_layer_t* layer, int x, int y, int w, int h, lv_color_t top,
+                     lv_color_t bottom, int radius = 0)
 {
-  String encoded = "";
-  char buf[5];
-  for (size_t i = 0; i < str.length(); i++)
+  const lv_area_t a = {x, y, x + w - 1, y + h - 1};
+  if (!on_strip(layer, a))
+    return;
+  lv_draw_rect_dsc_t dsc;
+  lv_draw_rect_dsc_init(&dsc);
+  dsc.bg_color = top;
+  dsc.radius = radius;
+  if (!lv_color_eq(top, bottom))
   {
-    char c = str.charAt(i);
-    // Unreserved characters according to RFC 3986
-    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
-        c == '_' || c == '.' || c == '~')
+    dsc.bg_grad.dir = LV_GRAD_DIR_VER;
+    dsc.bg_grad.stops_count = 2;
+    dsc.bg_grad.stops[0] = {top, LV_OPA_COVER, 0};
+    dsc.bg_grad.stops[1] = {bottom, LV_OPA_COVER, 255};
+  }
+  lv_draw_rect(layer, &dsc, &a);
+}
+
+static void draw_box(lv_layer_t* layer, int x, int y, int w, int h, lv_color_t color,
+                     int radius = 0)
+{
+  draw_box(layer, x, y, w, h, color, color, radius);
+}
+
+static void draw_line(lv_layer_t* layer, float x1, float y1, float x2, float y2, int width,
+                      lv_color_t color)
+{
+  lv_draw_line_dsc_t dsc;
+  lv_draw_line_dsc_init(&dsc);
+  dsc.color = color;
+  dsc.width = width;
+  dsc.round_start = dsc.round_end = width > 2;
+  dsc.p1.x = lroundf(x1);
+  dsc.p1.y = lroundf(y1);
+  dsc.p2.x = lroundf(x2);
+  dsc.p2.y = lroundf(y2);
+  lv_draw_line(layer, &dsc);
+}
+
+// Degrees run clockwise from 3 o'clock
+static void draw_arc(lv_layer_t* layer, int cx, int cy, int r, int from, int to, int width,
+                     lv_color_t color)
+{
+  lv_draw_arc_dsc_t dsc;
+  lv_draw_arc_dsc_init(&dsc);
+  dsc.color = color;
+  dsc.width = width;
+  dsc.center.x = cx;
+  dsc.center.y = cy;
+  dsc.radius = r;
+  dsc.start_angle = from;
+  dsc.end_angle = to;
+  lv_draw_arc(layer, &dsc);
+}
+
+static void draw_triangle(lv_layer_t* layer, float x1, float y1, float x2, float y2, float x3,
+                          float y3, lv_color_t color)
+{
+  lv_draw_triangle_dsc_t dsc;
+  lv_draw_triangle_dsc_init(&dsc);
+  dsc.color = color;
+  dsc.p[0].x = lroundf(x1);
+  dsc.p[0].y = lroundf(y1);
+  dsc.p[1].x = lroundf(x2);
+  dsc.p[1].y = lroundf(y2);
+  dsc.p[2].x = lroundf(x3);
+  dsc.p[2].y = lroundf(y3);
+  lv_draw_triangle(layer, &dsc);
+}
+
+static int text_width(const lv_font_t* font, const char* text)
+{
+  lv_point_t size;
+  lv_text_get_size(&size, text, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+  return size.x;
+}
+
+// One line of text on a baseline. x is its left edge, center or right edge, depending on align.
+static void draw_text(lv_layer_t* layer, const lv_font_t* font, lv_color_t color, int x,
+                      int baseline, const char* text, lv_text_align_t align = LV_TEXT_ALIGN_LEFT)
+{
+  const int top = baseline - (font->line_height - font->base_line);
+  const int bottom = top + font->line_height - 1;
+  if (bottom < layer->_clip_area.y1 || top > layer->_clip_area.y2)
+    return;
+  const int w = text_width(font, text);
+  if (align == LV_TEXT_ALIGN_CENTER)
+    x -= w / 2;
+  else if (align == LV_TEXT_ALIGN_RIGHT)
+    x -= w;
+  lv_draw_label_dsc_t dsc;
+  lv_draw_label_dsc_init(&dsc);
+  dsc.text = text;
+  dsc.text_local = 1;
+  dsc.font = font;
+  dsc.color = color;
+  dsc.flag = LV_TEXT_FLAG_EXPAND;
+  const lv_area_t a = {x, top, x + w, bottom};
+  lv_draw_label(layer, &dsc, &a);
+}
+
+// Shortens names that do not fit: the region goes first, then letters
+static void draw_text_fit(lv_layer_t* layer, const lv_font_t* font, lv_color_t color, int x,
+                          int baseline, const char* text, int max_w)
+{
+  char buf[64];
+  strlcpy(buf, text, sizeof(buf));
+  if (text_width(font, buf) > max_w)
+    if (char* comma = strchr(buf, ','))
+      *comma = 0;
+  size_t len = strlen(buf);
+  while (text_width(font, buf) > max_w && len > 0)
+  {
+    while (len > 0 && (buf[--len] & 0xc0) == 0x80)
     {
-      encoded += c;
+    }  // whole UTF-8 characters
+    strlcpy(buf + len, "...", sizeof(buf) - len);
+  }
+  draw_text(layer, font, color, x, baseline, buf);
+}
+
+// Offline is a different shape (flat bars, struck through), not a different color.
+static void draw_wifi(lv_layer_t* layer, int x, int bottom, lv_color_t ink, lv_color_t back)
+{
+  const lv_color_t off = lv_color_mix(ink, back, 80);
+  for (int i = 0; i < 4; i++)
+  {
+    const int h = wifi_level < 0 ? 4 : 4 + i * 3;
+    draw_box(layer, x + i * 5, bottom - h, 3, h, wifi_level < 0 || i < wifi_level ? ink : off);
+  }
+  if (wifi_level < 0)
+    draw_line(layer, x - 1, bottom, x + 18, bottom - 13, 2, ink);
+}
+
+// ---------------------------------------------------------------- weather icons
+
+// What is behind an icon at a height on the screen; it cuts the crescent out of the moon
+static lv_color_t (*backdrop)(int y);
+static lv_color_t backdrop_plain(int) { return pal.bg; }
+
+struct Inks
+{
+  uint32_t sun, moon, cloud_top, cloud_bottom, cloud_back, rain, bolt, snow, fog;
+};
+static const Inks INKS_COLOR = {0xffc233, 0xffe9b0, 0xffffff, 0xcfdeec, 0xb4c5d8,
+                                0x8fd6ff, 0xffd54a, 0xffffff, 0xe3ecf5};
+static const Inks INKS_GAUGE = {0xf2f5f4, 0xf2f5f4, 0xa3afaf, 0xa3afaf, 0x74807f,
+                                0x69c3d6, 0xff6a45, 0xf2f5f4, 0xa3afaf};
+
+// Icons are drawn on a 32 x 32 grid and scaled to any size. The almanac draws outlines, the other
+// styles fill the same shapes.
+struct Icon
+{
+  lv_layer_t* layer;
+  int x, y;
+  float k;
+  bool outline;
+  int pen;
+  const Inks& inks;
+
+  int at(float v) const { return lroundf(v * k); }
+
+  void disc(float cx, float cy, float r, lv_color_t top, lv_color_t bottom, int inset = 0) const
+  {
+    const int l = x + at(cx - r) + inset, t = y + at(cy - r) + inset;
+    const int d = at(2 * r) - 2 * inset;
+    draw_box(layer, l, t, d, d, top, bottom, LV_RADIUS_CIRCLE);
+  }
+  void hole(float cx, float cy, float r, int inset = 0) const
+  {
+    const int t = y + at(cy - r) + inset;
+    disc(cx, cy, r, backdrop(t), backdrop(t + at(2 * r) - 2 * inset - 1), inset);
+  }
+  void line(float x1, float y1, float x2, float y2, lv_color_t color, float width) const
+  {
+    draw_line(layer, x + x1 * k, y + y1 * k, x + x2 * k, y + y2 * k,
+              outline ? pen : LV_MAX(2, at(width)), color);
+  }
+  void sun(float cx, float cy, float r) const
+  {
+    if (!outline)
+    {
+      disc(cx, cy, r, hex(inks.sun), hex(inks.sun));
+      return;
+    }
+    r *= 0.65f;
+    disc(cx, cy, r, pal.ink, pal.ink);
+    hole(cx, cy, r, pen);
+    for (int i = 0; i < 8; i++)
+    {
+      const float c = cosf(i * (float)M_PI / 4), s = sinf(i * (float)M_PI / 4);
+      line(cx + c * r * 1.4f, cy + s * r * 1.4f, cx + c * r * 1.8f, cy + s * r * 1.8f, pal.ink, 0);
+    }
+  }
+  void moon(float cx, float cy, float r) const
+  {
+    const float hx = cx + r * 0.5f, hy = cy - r * 0.4f, hr = r * 0.85f;
+    if (outline)
+    {
+      // The circles cross at 19 and 264 degrees of the moon, 58 and 225 of the bite
+      draw_arc(layer, x + at(cx), y + at(cy), at(r), 18, 265, pen, pal.ink);
+      draw_arc(layer, x + at(hx), y + at(hy), at(hr) + pen, 58, 225, pen, pal.ink);
+      return;
+    }
+    disc(cx, cy, r, hex(inks.moon), hex(inks.moon));
+    hole(hx, hy, hr);
+  }
+  void puffs(float dx, float dy, float s, lv_color_t top, lv_color_t bottom, int inset) const
+  {
+    // Every part takes its share of one blend from the top of the cloud to its foot
+    const float parts[3][3] = {{9, 19, 6}, {16.2f, 14.6f, 8}, {23, 18.2f, 6.8f}};
+    const auto shade = [&](float py)
+    { return lv_color_mix(bottom, top, LV_CLAMP(0, (int)((py - 6.6f) * 255 / 18.4f), 255)); };
+    for (const float* p : parts)
+      disc(dx + p[0] * s, dy + p[1] * s, p[2] * s, shade(p[1] - p[2]), shade(p[1] + p[2]), inset);
+    const int l = x + at(dx + 9 * s), t = y + at(dy + 17 * s);
+    draw_box(layer, l, t, x + at(dx + 23 * s) - l, y + at(dy + 25 * s) - inset - t, shade(17),
+             shade(25));
+  }
+  void cloud(float dx, float dy, float s, bool back = false) const
+  {
+    if (outline)
+    {
+      puffs(dx, dy, s, pal.ink, pal.ink, 0);
+      puffs(dx, dy, s, pal.bg, pal.bg, pen);
+    }
+    else if (back)
+      puffs(dx, dy, s, hex(inks.cloud_back), hex(inks.cloud_back), 0);
+    else
+      puffs(dx, dy, s, hex(inks.cloud_top), hex(inks.cloud_bottom), 0);
+  }
+};
+
+static void shape_icon(lv_layer_t* layer, int x, int y, int size, const Sky& sky)
+{
+  // Rays, round line ends and drops reach a little past the grid
+  const int spill = 2 + size / 8;
+  if (!on_strip(layer, {x - spill, y - spill, x + size + spill, y + size + spill}))
+    return;
+  const bool outline = style_id == STYLE_ALMANAC;
+  const Inks& inks = style_id == STYLE_GAUGE ? INKS_GAUGE : INKS_COLOR;
+  const Icon icon = {layer, x, y, size / 32.0f, outline, size > 60 ? 3 : size > 40 ? 2 : 1, inks};
+  const lv_color_t rain = outline ? pal.ink : hex(inks.rain);
+  const lv_color_t snow = outline ? pal.ink : hex(inks.snow);
+
+  if (sky.look == LOOK_CLEAR)
+  {
+    if (sky.is_day)
+      icon.sun(16, 16, outline ? 14 : 11);
+    else
+      icon.moon(15, 17, 11);
+    return;
+  }
+  if (sky.look == LOOK_FOG)
+  {
+    static const uint8_t BANDS[4][2] = {{6, 26}, {3, 22}, {9, 29}, {5, 24}};
+    for (int i = 0; i < 4; i++)
+      icon.line(BANDS[i][0], 8 + i * 6, BANDS[i][1], 8 + i * 6, outline ? pal.ink : hex(inks.fog),
+                2.6f);
+    return;
+  }
+
+  // Whatever falls needs room under the cloud
+  const bool falls = sky.look > LOOK_FOG;
+  const float dy = falls ? -4.5f : 3;
+  if (sky.disc)
+  {
+    const float r = sky.level == 1 ? 10 : 8;
+    const float cx = 21, cy = falls ? 9 : 11;
+    if (sky.is_day)
+      icon.sun(cx, cy, r);
+    else
+      icon.moon(cx, cy, r);
+  }
+  if (sky.look == LOOK_CLOUDY)
+    icon.cloud(8, -1, 0.8f, true);
+  if (sky.look == LOOK_PARTLY && sky.level == 1)
+    icon.cloud(-1, 11, 0.68f);
+  else
+    icon.cloud(-1, dy, 0.95f, sky.look == LOOK_STORM);
+
+  switch (sky.look)
+  {
+    case LOOK_RAIN:
+    {
+      const int n = sky.level == 3 ? 4 : sky.level == 2 ? 3 : 2;
+      const float len = sky.level == 1 ? 0.6f : 1;
+      for (int i = 0; i < n; i++)
+      {
+        const float px = 16 + (i - (n - 1) / 2.0f) * (n == 4 ? 5 : 6);
+        icon.line(px + 1, 23.5f, px + 1 - 2.4f * len, 23.5f + 5.5f * len, rain, 2.4f);
+      }
+      break;
+    }
+    case LOOK_SLEET:
+      icon.line(10, 23.5f, 8, 29, rain, 2.4f);
+      icon.disc(16, 26, 2, snow, snow);
+      icon.line(23, 23.5f, 21, 29, rain, 2.4f);
+      break;
+    case LOOK_SNOW:
+      for (int i = 0; i < sky.level + 1 + (sky.level == 3); i++)
+        icon.disc(9 + (i % 3) * 7 + (i > 2 ? 3 : 0), (i > 2 ? 30 : 25) + (i == 1 ? 3 : 0), 2, snow,
+                  snow);
+      break;
+    case LOOK_STORM:
+    {
+      const lv_color_t bolt = outline ? hex(is_dark() ? 0xff7a6b : 0xc0152f) : hex(inks.bolt);
+      const float k = icon.k;
+      draw_triangle(layer, x + 19 * k, y + 14 * k, x + 10.5f * k, y + 24.5f * k, x + 17.5f * k,
+                    y + 24.5f * k, bolt);
+      draw_triangle(layer, x + 12.5f * k, y + 31.5f * k, x + 21 * k, y + 21 * k, x + 14 * k,
+                    y + 21 * k, bolt);
+      if (sky.level == 3)  // hail
+      {
+        icon.disc(6, 26, 2, snow, snow);
+        icon.disc(25, 26, 2, snow, snow);
+      }
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+// Sprites are 10 cells wide. y sun, m moon, w cloud, g its shade, b rain.
+static const char SPR_SUN[] =
+    "....yy...."
+    ".y......y."
+    "...yyyy..."
+    "..yyyyyy.."
+    "y.yyyyyy.y"
+    "y.yyyyyy.y"
+    "..yyyyyy.."
+    "...yyyy..."
+    ".y......y."
+    "....yy....";
+static const char SPR_MOON[] =
+    "...mmm...."
+    "..mmm....."
+    ".mmm......"
+    ".mmm......"
+    ".mmm......"
+    ".mmmm....m"
+    ".mmmmm..mm"
+    "..mmmmmmm."
+    "...mmmmm..";
+static const char SPR_PARTLY[] =
+    "......yy.."
+    "....yyyyy."
+    "...yyyyyyy"
+    "...wwwyyyy"
+    "..wwwwwyy."
+    ".wwwwwwww."
+    "wwwwwwwwww"
+    "wwwwwwwwww"
+    ".gggggggg.";
+static const char SPR_PARTLY_NIGHT[] =
+    ".....mm..."
+    "....mm...."
+    "....mm...m"
+    "...wwwmmmm"
+    "..wwwwwmm."
+    ".wwwwwwww."
+    "wwwwwwwwww"
+    "wwwwwwwwww"
+    ".gggggggg.";
+static const char SPR_CLOUD[] =
+    ".........."
+    "....www..."
+    "..wwwwww.."
+    ".wwwwwwww."
+    "wwwwwwwwww"
+    "wwwwwwwwww"
+    ".gggggggg.";
+static const char SPR_FOG[] =
+    ".........."
+    ".wwwwww..."
+    ".........."
+    "...wwwwwww"
+    ".........."
+    "wwwwwww..."
+    ".........."
+    "..wwwwww..";
+// Tops for falling weather, five rows, and what falls from them
+static const char SPR_TOP[] =
+    "...www...."
+    ".wwwwwww.."
+    "wwwwwwwwww"
+    "wwwwwwwwww"
+    ".gggggggg.";
+static const char SPR_TOP_SUN[] =
+    "...wwwyyy."
+    ".wwwwwwyyy"
+    "wwwwwwwwwy"
+    "wwwwwwwwww"
+    ".gggggggg.";
+static const char SPR_TOP_MOON[] =
+    "...www.mm."
+    ".wwwwwwm.."
+    "wwwwwwwwmm"
+    "wwwwwwwwww"
+    ".gggggggg.";
+static const char SPR_TOP_DARK[] =
+    "...ggg...."
+    ".ggggggg.."
+    "gggggggggg"
+    "gggggggggg"
+    ".ggggyygg.";
+static const char SPR_DRIZZLE[] =
+    ".........."
+    "..b....b.."
+    ".........."
+    ".....b....";
+static const char SPR_RAIN[] =
+    ".........."
+    ".b..b..b.."
+    ".b..b..b.."
+    "..b..b..b."
+    "..b..b..b.";
+static const char SPR_HEAVY[] =
+    ".b.b.b.b.b"
+    ".b.b.b.b.b"
+    ".........."
+    "b.b.b.b.b."
+    "b.b.b.b.b.";
+static const char SPR_SLEET[] =
+    ".........."
+    ".b..w..b.."
+    ".b.....b.."
+    "...b..w..."
+    ".w.b.....w";
+static const char SPR_SNOW_LIGHT[] =
+    ".........."
+    "..w....w.."
+    ".........."
+    ".....w....";
+static const char SPR_SNOW[] =
+    ".........."
+    ".w...w..w."
+    ".........."
+    "...w...w.."
+    ".w...w...w";
+static const char SPR_SNOW_HEAVY[] =
+    ".........."
+    "w.w.w.w.w."
+    ".........."
+    ".w.w.w.w.w"
+    "w.w.w.w.w.";
+static const char SPR_BOLT[] =
+    "...yy....."
+    "..yyyy...."
+    "....yy...."
+    "...yy....."
+    "...y......";
+static const char SPR_BOLT_HAIL[] =
+    "...yy....."
+    ".wyyyy..w."
+    "....yy...."
+    "w..yy..w.."
+    "...y.....w";
+
+// Runs of one color become one box
+static void draw_sprite(lv_layer_t* layer, const char* cells, int x, int y, int cell)
+{
+  for (int i = 0; cells[i];)
+  {
+    int n = 1;
+    while (cells[i + n] == cells[i] && (i + n) % 10) n++;
+    if (cells[i] != '.')
+    {
+      const char c = cells[i];
+      const uint32_t color = c == 'y'   ? 0xffd541
+                             : c == 'm' ? 0xfff1c9
+                             : c == 'w' ? 0xffffff
+                             : c == 'g' ? 0xaebfd4
+                                        : 0x6fd0ff;
+      draw_box(layer, x + i % 10 * cell, y + i / 10 * cell, n * cell, cell, hex(color));
+    }
+    i += n;
+  }
+}
+
+static void pixel_icon(lv_layer_t* layer, int x, int y, int size, const Sky& sky)
+{
+  const int cell = size / 10;
+  const char* top = SPR_TOP;
+  const char* below = nullptr;
+  switch (sky.look)
+  {
+    case LOOK_CLEAR:
+      top = sky.is_day ? SPR_SUN : SPR_MOON;
+      break;
+    case LOOK_PARTLY:
+      top = sky.is_day ? SPR_PARTLY : SPR_PARTLY_NIGHT;
+      break;
+    case LOOK_CLOUDY:
+      top = SPR_CLOUD;
+      break;
+    case LOOK_FOG:
+      top = SPR_FOG;
+      break;
+    case LOOK_RAIN:
+      top = !sky.disc ? SPR_TOP : sky.is_day ? SPR_TOP_SUN : SPR_TOP_MOON;
+      below = sky.level == 1 ? SPR_DRIZZLE : sky.level == 2 ? SPR_RAIN : SPR_HEAVY;
+      break;
+    case LOOK_SLEET:
+      below = SPR_SLEET;
+      break;
+    case LOOK_SNOW:
+      below = sky.level == 1 ? SPR_SNOW_LIGHT : sky.level == 2 ? SPR_SNOW : SPR_SNOW_HEAVY;
+      break;
+    case LOOK_STORM:
+      top = SPR_TOP_DARK;
+      below = sky.level == 3 ? SPR_BOLT_HAIL : SPR_BOLT;
+      break;
+  }
+  draw_sprite(layer, top, x, y, cell);
+  if (below)
+    draw_sprite(layer, below, x, y + 5 * cell, cell);
+}
+
+// ---------------------------------------------------------------- the five main screens
+
+static int display_temp(float celsius)
+{
+  return lroundf(use_fahrenheit ? celsius * 9 / 5 + 32 : celsius);
+}
+
+static Text temp_text(float celsius)
+{
+  Text t;
+  snprintf(t.s, sizeof(t.s), "%d°", display_temp(celsius));
+  return t;
+}
+
+static Text current_temp() { return weather.valid ? temp_text(weather.temp) : Text{"--°"}; }
+
+// Low temperature or chance of rain
+static Text row_left(const ForecastRow& row)
+{
+  Text t = temp_text(row.left);
+  if (show_hourly)
+    snprintf(t.s, sizeof(t.s), "%d%%", (int)lroundf(row.left));
+  return t;
+}
+
+static Text hour_text(int hour)
+{
+  Text t;
+  if (use_24_hour)
+    snprintf(t.s, sizeof(t.s), "%02d:00", hour);
+  else
+    snprintf(t.s, sizeof(t.s), "%d%s", hour % 12 ? hour % 12 : 12, hour < 12 ? tr().am : tr().pm);
+  return t;
+}
+
+static Text row_name(int i, const ForecastRow& row, bool narrow)
+{
+  Text t;
+  if (i == 0 && current_language != LANG_FR)  // the French words are too long for the column
+    snprintf(t.s, sizeof(t.s), "%s", show_hourly ? tr().now : tr().today);
+  else if (!show_hourly)
+    snprintf(t.s, sizeof(t.s), "%s", tr().weekdays[row.when]);
+  else if (use_24_hour && narrow)
+    snprintf(t.s, sizeof(t.s), "%02dh", row.when);
+  else if (!use_24_hour && row.when == 12 && !narrow)
+    snprintf(t.s, sizeof(t.s), "%s", tr().noon);
+  else
+    t = hour_text(row.when);
+  return t;
+}
+
+static const ForecastRow* forecast() { return show_hourly ? weather.hourly : weather.daily; }
+
+static bool starry() { return mood() == MOOD_NIGHT && current_sky.look <= LOOK_PARTLY; }
+
+static void draw_rows(lv_layer_t* layer, const Rows& r)
+{
+  for (int i = 0; i < 7; i++)
+  {
+    const ForecastRow& row = forecast()[i];
+    const int y = r.baseline + i * r.pitch;
+    const lv_font_t* font = STYLES[style_id].font;
+    const bool bold = style_id == STYLE_ALMANAC && i == 0;
+    draw_text(layer, bold ? r.strong : font, r.ink, r.name_x, y, row_name(i, row, false).s);
+    STYLES[style_id].icon(layer, r.icon_x, y - 6 - r.icon_size / 2, r.icon_size,
+                          sky_for(row.code, row.is_day));
+    const bool wet = style_id == STYLE_ALMANAC && show_hourly && row.left >= 50;
+    draw_text(layer, font, wet ? hex(is_dark() ? 0xff7a6b : 0xc0152f) : r.left, r.left_x, y,
+              row_left(row).s, LV_TEXT_ALIGN_RIGHT);
+    draw_text(layer, r.strong, r.temp, r.temp_x, y, temp_text(row.temp).s, LV_TEXT_ALIGN_RIGHT);
+  }
+}
+
+// --- 1. Sky: a blend that follows the weather, and a glass panel
+
+static const uint32_t SKY_COLORS[][2] = {
+    {0x1f68b8, 0x6fabdc}, {0x36485d, 0x6a8199}, {0x2a2f4d, 0x5b5f86}, {0x0b1233, 0x374a86}};
+
+static lv_color_t sky_at(int y)
+{
+  const uint32_t* c = SKY_COLORS[mood()];
+  return lv_color_mix(hex(c[1]), hex(c[0]), LV_CLAMP(0, y * 255 / (SCREEN_HEIGHT - 1), 255));
+}
+static lv_color_t glass_at(int y)
+{
+  return lv_color_mix(hex(is_dark() ? 0x0a1130 : 0x0c2c55), sky_at(y), is_dark() ? 140 : 107);
+}
+
+static void draw_sky(lv_layer_t* layer)
+{
+  const lv_color_t white = lv_color_white();
+  draw_box(layer, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, sky_at(0), sky_at(SCREEN_HEIGHT - 1));
+  if (starry())
+  {
+    static const uint8_t STARS[][2] = {{20, 40}, {104, 40}, {228, 34}, {224, 126}, {12, 126}};
+    for (const uint8_t* s : STARS) draw_box(layer, s[0], s[1], 2, 2, white);
+  }
+  draw_text(layer, &aura_sky_16, white, 12, 20, clock_text);
+  draw_wifi(layer, 210, 20, white, sky_at(12));
+  backdrop = sky_at;
+  if (weather.valid)
+    shape_icon(layer, 10, 32, 90, current_sky);
+  const Text temp = current_temp();
+  draw_text(layer, &aura_sky_68, white, LV_MIN(110, 236 - text_width(&aura_sky_68, temp.s)), 86,
+            temp.s);
+  draw_text(layer, &aura_sky_16, white, LV_MIN(114, 234 - text_width(&aura_sky_16, detail_text)),
+            108, detail_text);
+  draw_text_fit(layer, &aura_sky_16, white, 114, 127, location.c_str(), 118);
+
+  draw_box(layer, 8, 132, 224, 180, glass_at(132), glass_at(311), 14);
+  backdrop = glass_at;
+  if (weather.valid)
+    draw_rows(layer,
+              {20, 100, 172, 222, 22, 177, 21, &aura_sky_bold_16, white, hex(0xc3e2fb), white});
+}
+
+// --- 2. Almanac: ink on paper
+
+static void draw_almanac(lv_layer_t* layer)
+{
+  const lv_font_t* font = &aura_almanac_16;
+  draw_box(layer, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, pal.bg);
+  const int clock_x = 204 - text_width(font, clock_text);
+  draw_text_fit(layer, &aura_almanac_bold_16, pal.ink, 12, 20, location.c_str(), clock_x - 20);
+  draw_text(layer, font, pal.ink, clock_x, 20, clock_text);
+  draw_wifi(layer, 210, 20, pal.ink, pal.bg);
+  draw_box(layer, 12, 28, 216, 2, pal.ink);
+  draw_box(layer, 12, 32, 216, 1, pal.ink);
+
+  backdrop = backdrop_plain;
+  const Text temp = current_temp();
+  draw_text(layer, &aura_almanac_84, pal.ink, 8, 104, temp.s);
+  const int icon_x = LV_MAX(138, 14 + text_width(&aura_almanac_84, temp.s));
+  if (weather.valid)
+    shape_icon(layer, icon_x, 38, 230 - icon_x, current_sky);
+  draw_text(layer, font, pal.ink, 12, 130, detail_text);
+
+  if (!weather.valid)
+    return;
+  for (int i = 1; i < 7; i++)
+    draw_box(layer, 12, 161 + i * 22, 216, 1, lv_color_mix(pal.ink, pal.bg, 60));
+  draw_rows(layer,
+            {12, 96, 176, 228, 20, 178, 22, &aura_almanac_bold_16, pal.ink, pal.dim, pal.ink});
+}
+
+// --- 3. Gauge: today's range on a dial, the forecast as bars
+
+static lv_color_t gauge_face() { return hex(is_dark() ? 0x181c21 : 0x31383e); }
+static lv_color_t backdrop_face(int) { return gauge_face(); }
+
+static void draw_gauge(lv_layer_t* layer)
+{
+  const lv_font_t* font = &aura_gauge_16;
+  const lv_font_t* small = &aura_gauge_13;
+  const lv_color_t cold = hex(0x69c3d6);
+  const int cx = 120, cy = 96;
+  draw_box(layer, 0, 0, SCREEN_WIDTH, 190, pal.bg);
+  draw_box(layer, cx - 92, cy - 92, 185, 185, gauge_face(), LV_RADIUS_CIRCLE);
+
+  // Six numbers on 240 degrees, starting low enough for the weather outside
+  const int step = use_fahrenheit ? 20 : 10;
+  const int now = weather.valid ? display_temp(weather.temp) : 0;
+  int base = use_fahrenheit ? 10 : -10;
+  while (now < base) base -= step;
+  while (now > base + 5 * step) base += step;
+  const auto angle = [&](int v)
+  { return 150 + (LV_CLAMP(base, v, base + 5 * step) - base) * 240 / (5 * step); };
+  const auto tick = [&](int deg, int r1, int r2, int width, lv_color_t color)
+  {
+    const float c = cosf(deg * (float)M_PI / 180), s = sinf(deg * (float)M_PI / 180);
+    draw_line(layer, cx + c * r1, cy + s * r1, cx + c * r2, cy + s * r2, width, color);
+  };
+  for (int i = 0; i <= 25; i++)
+  {
+    const int deg = 150 + i * 240 / 25;
+    if (i % 5)
+    {
+      tick(deg, 83, 88, 1, pal.dim);
+      continue;
+    }
+    tick(deg, 78, 88, 2, pal.ink);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", base + i / 5 * step);
+    draw_text(layer, small, pal.dim, cx + lroundf(cosf(deg * (float)M_PI / 180) * 66),
+              cy + 4 + lroundf(sinf(deg * (float)M_PI / 180) * 66), buf, LV_TEXT_ALIGN_CENTER);
+  }
+  if (weather.valid)
+  {
+    const int from = angle(display_temp(weather.daily[0].left));
+    const int to = angle(display_temp(weather.daily[0].temp));
+    if (to > from)
+      draw_arc(layer, cx, cy, 88, from, to, 6, cold);
+    tick(angle(now), 76, 90, 5, pal.accent);
+  }
+
+  draw_text(layer, &aura_gauge_56, pal.ink, cx + 5, cy + 18, current_temp().s,
+            LV_TEXT_ALIGN_CENTER);
+  draw_text(layer, small, pal.dim, cx, cy + 54, detail_text, LV_TEXT_ALIGN_CENTER);
+  backdrop = backdrop_face;
+  if (weather.valid)
+    shape_icon(layer, cx - 14, cy + 58, 28, current_sky);
+
+  char day[sizeof(clock_text)];
+  strlcpy(day, clock_text, sizeof(day));
+  if (char* space = strchr(day, ' '))
+  {
+    *space = 0;
+    draw_text(layer, font, pal.ink, 8, 35, space + 1);
+  }
+  draw_text(layer, font, pal.ink, 8, 19, day);
+  draw_wifi(layer, 212, 19, pal.ink, pal.bg);
+  draw_text_fit(layer, small, pal.ink, 8, 182, location.c_str(), 66);
+
+  draw_box(layer, 0, 190, SCREEN_WIDTH, 130, gauge_face());
+  if (!weather.valid)
+    return;
+  const ForecastRow* rows = forecast();
+  float low = rows[0].left, high = rows[0].temp;
+  for (int i = 1; i < 7; i++)
+  {
+    low = LV_MIN(low, rows[i].left);
+    high = LV_MAX(high, rows[i].temp);
+  }
+  for (int i = 0; i < 7; i++)
+  {
+    const int x = 18 + i * 34;
+    draw_text(layer, small, i ? pal.dim : pal.ink, x, 228, row_name(i, rows[i], true).s,
+              LV_TEXT_ALIGN_CENTER);
+    shape_icon(layer, x - 11, 231, 22, sky_for(rows[i].code, rows[i].is_day));
+    const Text temp = temp_text(rows[i].temp), left = row_left(rows[i]);
+    if (show_hourly)
+    {
+      const int h = LV_MAX(2, lroundf(rows[i].left * 0.3f));
+      draw_text(layer, font, pal.ink, x, 268, temp.s, LV_TEXT_ALIGN_CENTER);
+      draw_box(layer, x - 6, 302 - h, 12, h, cold);
+      draw_text(layer, small, pal.dim, x, 314, left.s, LV_TEXT_ALIGN_CENTER);
+      continue;
+    }
+    const float scale = 35 / LV_MAX(high - low, 1.0f);
+    const int top = 267 + lroundf((high - rows[i].temp) * scale);
+    const int bottom = LV_MAX(top + 4, 267 + (int)lroundf((high - rows[i].left) * scale));
+    draw_box(layer, x - 3, top, 6, bottom - top, cold, 3);
+    draw_text(layer, small, pal.ink, x + 2, top - 3, temp.s, LV_TEXT_ALIGN_CENTER);
+    draw_text(layer, small, pal.dim, x + 2, bottom + 13, left.s, LV_TEXT_ALIGN_CENTER);
+  }
+}
+
+// --- 4. Pixel town: everything sits on a grid of 4 pixels
+
+static void draw_pixel(lv_layer_t* layer)
+{
+  struct Scene
+  {
+    uint32_t high, low, hill, grass, roof, wall, wood, window;
+  };
+  static const Scene SCENES[] = {
+      {0x3d97d6, 0x5fb0e2, 0x58b368, 0x2f8a57, 0xe8704f, 0xfff0d6, 0x5a3b4d, 0x3d7fb0},
+      {0x5b6b8c, 0x6c7d9c, 0x4a8562, 0x2f6650, 0xa8534a, 0xd8ccc4, 0x3f3345, 0xffd541},
+      {0x3a3c63, 0x4f5180, 0x3a6a5c, 0x265046, 0x84404a, 0xb0a3ac, 0x2d2438, 0xffd541},
+      {0x141238, 0x2a2560, 0x234a56, 0x173640, 0x5b2f4a, 0x8d7f9c, 0x1d1730, 0xffd541}};
+  const Scene& c = SCENES[mood()];
+  const lv_color_t white = lv_color_white();
+  const auto cell = [&](int x, int y, int w, int h, uint32_t color)
+  { draw_box(layer, x * 4, y * 4, w * 4, h * 4, hex(color)); };
+
+  cell(0, 0, 60, 20, c.high);
+  cell(0, 20, 60, 19, c.low);
+  for (int x = 0; x < 60; x += 2) cell(x, 19, 1, 1, c.low);  // dithered edge
+  if (starry())
+  {
+    static const uint8_t STARS[][2] = {{36, 4}, {34, 12}, {36, 21}, {57, 18}, {31, 17}, {58, 9}};
+    for (const uint8_t* s : STARS) cell(s[0], s[1], 1, 1, 0xffffff);
+  }
+
+  if (weather.valid)
+  {
+    const Look look = current_sky.look;
+    if (look <= LOOK_PARTLY)
+    {
+      draw_sprite(layer, current_sky.is_day ? SPR_SUN : SPR_MOON, 160, 24, 6);
+      if (look == LOOK_PARTLY)
+        draw_sprite(layer, SPR_CLOUD, 188, 48, 4);
+      if (look == LOOK_PARTLY && current_sky.level > 1)
+        draw_sprite(layer, SPR_CLOUD, 140, 60, 4);
+    }
+    else if (look == LOOK_FOG)
+    {
+      for (int i = 0; i < 6; i++) cell(33 + i % 2 * 5, 8 + i * 3, 22, 1, 0xd5deea);
     }
     else
     {
-      // Percent-encode others
-      sprintf(buf, "%%%02X", (unsigned char)c);
+      if (current_sky.disc)
+        draw_sprite(layer, current_sky.is_day ? SPR_SUN : SPR_MOON, 178, 22, 5);
+      draw_sprite(layer, look == LOOK_STORM ? SPR_TOP_DARK : SPR_TOP, 148, 32, 8);
+      if (look == LOOK_CLOUDY)
+        draw_sprite(layer, SPR_CLOUD, 132, 60, 4);
+      if (look == LOOK_STORM)
+        draw_sprite(layer, SPR_BOLT, 172, 72, 6);
+    }
+  }
+
+  static const uint8_t HILL[] = {5, 5, 5, 5, 5, 5, 4, 4, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+                                 1, 1, 1, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5, 5, 5, 5, 5, 5,
+                                 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1};
+  for (int x = 0, n; x < 60; x += n)
+  {
+    for (n = 1; x + n < 60 && HILL[x + n] == HILL[x];) n++;
+    cell(x, 36 - HILL[x], n, HILL[x] + 1, c.hill);
+  }
+  cell(0, 36, 60, 3, c.grass);
+  cell(44, 23, 2, 5, c.wood);  // house
+  for (int i = 0; i < 5; i++) cell(39 - i, 25 + i, 3 + 2 * i, 1, c.roof);
+  cell(36, 30, 9, 7, c.wall);
+  cell(38, 32, 2, 2, c.window);
+  cell(42, 33, 2, 4, c.wood);
+  cell(52, 31, 1, 6, c.wood);  // trees
+  cell(50, 26, 5, 5, c.grass);
+  cell(51, 25, 3, 1, c.grass);
+  cell(30, 34, 1, 3, c.wood);
+  cell(29, 31, 3, 3, c.grass);
+
+  if (weather.valid && current_sky.look >= LOOK_RAIN)
+  {
+    const Look look = current_sky.look;
+    const bool snow = look == LOOK_SNOW;
+    const int n = 10 + current_sky.level * 5;
+    for (int i = 0; i < n; i++)
+    {
+      const bool flake = snow || (look == LOOK_SLEET && i % 2);
+      cell(33 + i * 17 % 27, 18 + i * 7 % 17, 1, flake ? 1 : 2, flake ? 0xffffff : 0xa9d9f5);
+    }
+    if (snow)
+      cell(0, 36, 60, 1, 0xffffff);
+  }
+
+  const lv_font_t* font = &aura_pixel_16;
+  draw_text(layer, font, white, 10, 20, clock_text);
+  draw_wifi(layer, 210, 20, white, hex(c.high));
+  draw_text(layer, &aura_pixel_80, white, 8, 84, current_temp().s);
+  draw_text(layer, font, white, 10, 104, detail_text);
+  draw_text_fit(layer, font, white, 10, 122, location.c_str(), 110);
+
+  draw_box(layer, 0, 148, SCREEN_WIDTH, 172, pal.bg);
+  backdrop = backdrop_plain;
+  if (weather.valid)
+    draw_rows(layer, {10, 100, 178, 230, 20, 188, 21, font, white, hex(0x8fd9ff), hex(0xffd541)});
+}
+
+// --- 5. Hills: the front hill follows the temperatures
+
+struct HillScene
+{
+  uint32_t sky_top, sky_bottom, far, middle, front, ink;
+};
+static const HillScene HILL_SCENES[] = {
+    {0xa9def0, 0xe3f5ee, 0x7fc4b4, 0x2b7d77, 0x0f4650, 0x0c3a47},
+    {0x8fa3b3, 0xc4cfd4, 0x7b95a0, 0x4b6b79, 0x1c3a48, 0x18303d},
+    {0x4c4f73, 0x9a93b3, 0x5f5f86, 0x434569, 0x23244a, 0xffffff},
+    {0x1a1440, 0x4a2f6b, 0x3d2d63, 0x2b2350, 0x130f30, 0xf0e8ff}};
+
+static lv_color_t hills_backdrop(int y)
+{
+  const HillScene& c = HILL_SCENES[mood()];
+  if (y > 200)
+    return hex(c.front);
+  return lv_color_mix(hex(c.sky_bottom), hex(c.sky_top), LV_CLAMP(0, y * 255 / 199, 255));
+}
+
+// Fills below a smooth line through the points. The top pixel of a column is see-through by the
+// part of it the hill does not cover, which keeps the edge smooth. Writes to the strip itself: a
+// draw task for every column took most of the time of the whole screen.
+static void draw_hill(lv_layer_t* layer, const float (*points)[2], int count, lv_color_t color)
+{
+  const lv_area_t& clip = layer->_clip_area;
+  float highest = points[0][1], lowest = highest;
+  for (int i = 1; i < count; i++)
+  {
+    highest = LV_MIN(highest, points[i][1]);
+    lowest = LV_MAX(lowest, points[i][1]);
+  }
+  if ((int)highest > clip.y2)
+    return;
+  if ((int)lowest < clip.y1)
+  {
+    draw_box(layer, 0, clip.y1, SCREEN_WIDTH, clip.y2 - clip.y1 + 1, color);
+    return;
+  }
+
+  // What is behind the hill has to be in the strip first
+  while (layer->draw_task_head)
+  {
+    lv_draw_dispatch_wait_for_request();
+    lv_draw_dispatch();
+  }
+  const uint16_t color16 = lv_color_to_u16(color);
+  const int stride = layer->draw_buf->header.stride / sizeof(uint16_t);
+  int seg = 0;
+  for (int x = clip.x1; x <= clip.x2; x++)
+  {
+    while (seg < count - 2 && x >= points[seg + 1][0]) seg++;
+    const float* a = points[seg];
+    const float* b = points[seg + 1];
+    const float t = (x - a[0]) / (b[0] - a[0]);
+    const float y = a[1] + (b[1] - a[1]) * t * t * (3 - 2 * t);
+    const int top = (int)y;
+    if (top > clip.y2)
+      continue;
+    int row = LV_MAX(top, clip.y1);
+    uint16_t* px =
+        (uint16_t*)lv_draw_layer_go_to_xy(layer, x - layer->buf_area.x1, row - layer->buf_area.y1);
+    if (row == top)
+    {
+      *px = lv_color_16_16_mix(color16, *px, 255 - (int)((y - top) * 255));
+      px += stride;
+      row++;
+    }
+    for (; row <= clip.y2; row++, px += stride) *px = color16;
+  }
+}
+
+static void draw_hills(lv_layer_t* layer)
+{
+  const HillScene& c = HILL_SCENES[mood()];
+  const lv_color_t ink = hex(c.ink), white = lv_color_white();
+  const lv_font_t* font = &aura_hills_15;
+  draw_box(layer, 0, 0, SCREEN_WIDTH, 200, hex(c.sky_top), hex(c.sky_bottom));
+  if (starry())
+  {
+    static const uint8_t STARS[][2] = {{136, 34}, {150, 104}, {228, 38}, {146, 60}, {226, 112}};
+    for (const uint8_t* s : STARS) draw_box(layer, s[0], s[1], 2, 2, white);
+  }
+  backdrop = hills_backdrop;
+  if (weather.valid)
+    shape_icon(layer, 142, 32, 90, current_sky);
+  draw_text(layer, font, ink, 12, 20, clock_text);
+  draw_wifi(layer, 210, 20, ink, hex(c.sky_top));
+  draw_text(layer, &aura_hills_76, ink, 8, 90, current_temp().s);
+  draw_text(layer, font, ink, 12, 111, detail_text);
+  draw_text_fit(layer, font, ink, 12, 129, location.c_str(), 128);
+
+  static const float FAR[][2] = {{0, 188}, {60, 162}, {130, 186}, {200, 162}, {240, 172}};
+  draw_hill(layer, FAR, 5, hex(c.far));
+
+  const ForecastRow* rows = forecast();
+  float low = rows[0].temp, high = rows[0].temp;
+  for (int i = 1; i < 7; i++)
+  {
+    low = LV_MIN(low, rows[i].temp);
+    high = LV_MAX(high, rows[i].temp);
+  }
+  // A quiet day should not look like the Alps
+  const float scale = 44 / LV_MAX(high - low, 8.0f);
+  float front[9][2], middle[9][2];
+  for (int i = 0; i < 9; i++)
+  {
+    const ForecastRow& row = rows[LV_CLAMP(0, i - 1, 6)];
+    front[i][0] = middle[i][0] = i == 0 ? 0 : i == 8 ? SCREEN_WIDTH : 18 + (i - 1) * 34;
+    front[i][1] = 192 + (high - row.temp) * scale + (i == 0 || i == 8 ? 4 : 0);
+    middle[i][1] = front[i][1] - 24;
+  }
+  draw_hill(layer, middle, 9, hex(c.middle));
+  draw_hill(layer, front, 9, hex(c.front));
+  if (!weather.valid)
+    return;
+
+  for (int i = 0; i < 7; i++)
+  {
+    const int x = 18 + i * 34;
+    draw_text(layer, &aura_hills_bold_16, white, x + 2, (int)front[i + 1][1] - 6,
+              temp_text(rows[i].temp).s, LV_TEXT_ALIGN_CENTER);
+    shape_icon(layer, x - 13, 246, 26, sky_for(rows[i].code, rows[i].is_day));
+    draw_text(layer, &aura_hills_12, white, x, 289, row_name(i, rows[i], true).s,
+              LV_TEXT_ALIGN_CENTER);
+    draw_text(layer, &aura_hills_12, hex(0xa6def0), x + 1, 307, row_left(rows[i]).s,
+              LV_TEXT_ALIGN_CENTER);
+  }
+}
+
+// The name of the forecast that shows, and a dot for each of the two
+static void draw_marker(lv_layer_t* layer)
+{
+  const Style& s = STYLES[style_id];
+  const int x = style_id == STYLE_SKY ? 20 : style_id == STYLE_PIXEL ? 10 : 12;
+  const bool white = style_id == STYLE_SKY || style_id == STYLE_PIXEL;
+  const lv_color_t ink = white                      ? lv_color_white()
+                         : style_id == STYLE_HILLS ? hex(HILL_SCENES[mood()].ink)
+                                                   : pal.ink;
+  const lv_color_t faint = lv_color_mix(ink, backdrop(s.split + 12), 60);
+  draw_text(layer, s.font, ink, x, s.split + 17, show_hourly ? tr().hourly : tr().daily);
+  for (int i = 0; i < 2; i++)
+    draw_box(layer, SCREEN_WIDTH - x - 18 + i * 12, s.split + 9, 6, 6,
+             i == !show_hourly ? ink : faint, s.radius ? 3 : 0);
+}
+
+static void main_draw_cb(lv_event_t* e)
+{
+  lv_layer_t* layer = lv_event_get_layer(e);
+  STYLES[style_id].draw(layer);
+  if (weather.valid)
+    draw_marker(layer);
+}
+
+// ---------------------------------------------------------------- widgets
+
+static lv_obj_t* make_box(lv_obj_t* parent, int x, int y, int w, int h)
+{
+  lv_obj_t* obj = lv_obj_create(parent);
+  lv_obj_set_pos(obj, x, y);
+  lv_obj_set_size(obj, w, h);
+  lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+  return obj;
+}
+
+static lv_obj_t* make_canvas(lv_obj_t* parent, int x, int y, int w, int h, lv_event_cb_t draw)
+{
+  lv_obj_t* obj = make_box(parent, x, y, w, h);
+  lv_obj_add_event_cb(obj, draw, LV_EVENT_DRAW_MAIN, NULL);
+  return obj;
+}
+
+static lv_obj_t* make_label(lv_obj_t* parent, const char* text, int x, int y, int w = 0)
+{
+  lv_obj_t* lbl = lv_label_create(parent);
+  if (w)
+    lv_obj_set_width(lbl, w);
+  lv_label_set_text(lbl, text);
+  lv_obj_set_pos(lbl, x, y);
+  return lbl;
+}
+
+static lv_obj_t* make_button(lv_obj_t* parent, const char* text, int x, int y, int w,
+                             lv_event_cb_t cb, bool primary = false)
+{
+  lv_obj_t* btn = lv_button_create(parent);
+  lv_obj_set_pos(btn, x, y);
+  lv_obj_set_size(btn, w, 40);
+  lv_obj_set_state(btn, LV_STATE_CHECKED, primary);
+  lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_t* lbl = lv_label_create(btn);
+  lv_label_set_text(lbl, text);
+  lv_obj_center(lbl);
+  return btn;
+}
+
+// Full-screen panel, with a header if it has a title
+static lv_obj_t* make_panel(lv_obj_t* parent, const char* title)
+{
+  lv_obj_t* panel = make_box(parent, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+  lv_obj_add_style(panel, &st_ground, 0);
+  if (title)
+  {
+    lv_obj_t* header = make_box(panel, 0, 0, SCREEN_WIDTH, 34);
+    lv_obj_add_style(header, &st_accent, 0);
+    lv_obj_set_style_radius(header, 0, 0);
+    make_label(header, title, 10, 8);
+  }
+  return panel;
+}
+
+// Shortens text that does not fit with dots
+static void fit_label(lv_obj_t* lbl, int w)
+{
+  lv_label_set_long_mode(lbl, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_size(lbl, w, STYLES[style_id].font->line_height);
+}
+
+// One line of a list in the format of dropdown options
+static Text list_item(const char* list, int index)
+{
+  while (index--) list = strchr(list, '\n') + 1;
+  Text t;
+  snprintf(t.s, sizeof(t.s), "%.*s", (int)strcspn(list, "\n"), list);
+  return t;
+}
+
+// Buttons for a list of options, the current one filled
+static void make_choice(lv_obj_t* page, int y, const char* options, int count, int columns,
+                        int selected, lv_event_cb_t cb)
+{
+  const int gap = 6, w = (SCREEN_WIDTH - 20 + gap) / columns - gap;
+  lv_obj_t* box = make_box(page, 10, y, SCREEN_WIDTH - 20, (count + columns - 1) / columns * 44);
+  for (int i = 0; i < count; i++)
+    make_button(box, list_item(options, i).s, i % columns * (w + gap), i / columns * 44, w, cb,
+                i == selected);
+}
+
+// The option that was tapped, which becomes the filled one
+static int picked(lv_event_t* e)
+{
+  lv_obj_t* btn = (lv_obj_t*)lv_event_get_target(e);
+  lv_obj_t* box = lv_obj_get_parent(btn);
+  for (uint32_t i = 0; i < lv_obj_get_child_count(box); i++)
+    lv_obj_set_state(lv_obj_get_child(box, i), LV_STATE_CHECKED, lv_obj_get_child(box, i) == btn);
+  return lv_obj_get_index(btn);
+}
+
+static Brightness brightness_day = {&day_brightness, "dayBrightness"};
+static Brightness brightness_night = {&night_brightness, "nightBrightness"};
+
+static void brightness_cb(lv_event_t* e)
+{
+  const Brightness* b = (const Brightness*)lv_event_get_user_data(e);
+  *b->value = lv_slider_get_value((lv_obj_t*)lv_event_get_target(e));
+  apply_backlight();
+  if (lv_event_get_code(e) == LV_EVENT_RELEASED)  // not on every step: flash wears out
+    prefs.putUInt(b->key, *b->value);
+}
+
+static lv_obj_t* make_brightness(lv_obj_t* page, const char* text, int y, Brightness* b, int max)
+{
+  make_label(page, text, 10, y);
+  lv_obj_t* slider = lv_slider_create(page);
+  lv_obj_set_pos(slider, 21, y + 34);  // room for the knob at the end stops
+  lv_obj_set_size(slider, SCREEN_WIDTH - 42, 12);
+  lv_obj_set_ext_click_area(slider, 14);
+  lv_slider_set_range(slider, 1, max);
+  lv_slider_set_value(slider, *b->value, LV_ANIM_OFF);
+  lv_obj_set_style_pad_all(slider, 5, LV_PART_KNOB);
+  lv_obj_add_event_cb(slider, brightness_cb, LV_EVENT_VALUE_CHANGED, b);
+  lv_obj_add_event_cb(slider, brightness_cb, LV_EVENT_RELEASED, b);
+  return slider;
+}
+
+// 36px rows for a resistive panel. Such a list is taller than the space above or below its
+// dropdown, so once LVGL has opened it, show it whole against the bottom edge.
+static void dropdown_open_cb(lv_event_t* e)
+{
+  lv_obj_t* dd = (lv_obj_t*)lv_event_get_target(e);
+  if (!lv_dropdown_is_open(dd))
+    return;
+  lv_obj_t* list = lv_dropdown_get_list(dd);
+  lv_obj_set_height(list, LV_SIZE_CONTENT);
+  lv_obj_update_layout(list);
+  if (lv_obj_get_height(list) > SCREEN_HEIGHT)  // search results can still need to scroll
+    lv_obj_set_height(list, SCREEN_HEIGHT);
+  lv_obj_set_y(list, SCREEN_HEIGHT - lv_obj_get_height(list));
+}
+
+static lv_obj_t* make_dropdown(lv_obj_t* parent, int w, const char* options, int selected,
+                               lv_event_cb_t cb)
+{
+  lv_obj_t* dd = lv_dropdown_create(parent);
+  lv_obj_set_width(dd, w);
+  lv_obj_set_ext_click_area(dd, 4);
+  lv_dropdown_set_options(dd, options);
+  lv_dropdown_set_selected(dd, selected);
+  lv_obj_t* list = lv_dropdown_get_list(dd);
+  lv_obj_set_style_text_line_space(list, 18, 0);
+  lv_obj_set_style_text_line_space(list, 18, LV_PART_SELECTED);
+  // The dropdown's own handler opens the list on RELEASED; CLICKED comes after it
+  lv_obj_add_event_cb(dd, dropdown_open_cb, LV_EVENT_CLICKED, NULL);
+  if (cb)
+    lv_obj_add_event_cb(dd, cb, LV_EVENT_VALUE_CHANGED, NULL);
+  return dd;
+}
+
+// ---------------------------------------------------------------- main screen
+
+static void update_texts()
+{
+  if (!main_view)
+    return;
+  char detail[sizeof(detail_text)] = "";
+  const uint32_t age = millis() - last_weather_ok_ms;
+  if (weather.valid && age > WEATHER_STALE_MS)
+  {
+    const unsigned mins = age / 60000;
+    char num[12];
+    if (mins < 60)
+      snprintf(num, sizeof(num), "%um", mins);
+    else if (mins < 48 * 60)
+      snprintf(num, sizeof(num), "%uh", mins / 60);
+    else
+      snprintf(num, sizeof(num), "%ud", mins / 1440);
+    snprintf(detail, sizeof(detail), tr().stale_fmt, num);
+  }
+  else if (weather.valid)
+  {
+    snprintf(detail, sizeof(detail), "%s %d°%c", tr().feels_like_temp,
+             display_temp(weather.feels_like), use_fahrenheit ? 'F' : 'C');
+  }
+  if (strcmp(detail, detail_text) != 0)
+  {
+    strcpy(detail_text, detail);
+    const lv_area_t top = {0, 0, SCREEN_WIDTH - 1, STYLES[style_id].split};
+    lv_obj_invalidate_area(main_view, &top);
+  }
+
+  const char* note = !weather.valid
+                         ? WiFi.status() == WL_CONNECTED ? tr().no_weather_data : tr().no_wifi
+                     : hint_shows ? tr().hint_settings
+                                  : "";
+  // LVGL repaints a label for the same text or position too
+  if (strcmp(lv_label_get_text(lbl_note), note) == 0)
+    return;
+  lv_label_set_text(lbl_note, note);
+  lv_obj_set_flag(lbl_note, LV_OBJ_FLAG_HIDDEN, !note[0]);
+  lv_obj_align(lbl_note, LV_ALIGN_BOTTOM_MID, 0, weather.valid ? -8 : -50);
+}
+
+// After the first good fetch of every boot a note teaches where the settings are.
+static void hint_cb(lv_timer_t* timer)
+{
+  hint_shows = false;
+  lv_timer_delete(timer);
+  update_texts();
+}
+
+static void render_weather()
+{
+  if (!main_view)
+    return;
+  current_sky =
+      weather.valid ? sky_for(weather.code, weather.is_day) : Sky{LOOK_PARTLY, 2, true, true};
+  apply_palette();
+  update_texts();
+  lv_obj_invalidate(main_view);
+}
+
+static void main_cb(lv_event_t* e)
+{
+  (void)e;
+  lv_point_t p;
+  lv_indev_get_point(lv_indev_active(), &p);
+  const int split = STYLES[style_id].split;
+  if (p.y < split)
+  {
+    create_settings(PAGE_HOME);
+    return;
+  }
+  show_hourly = !show_hourly;
+  const lv_area_t below = {0, split, SCREEN_WIDTH - 1, SCREEN_HEIGHT - 1};
+  lv_obj_invalidate_area(main_view, &below);
+}
+
+static void create_ui()
+{
+  lv_obj_t* scr = lv_screen_active();
+  lv_obj_clean(scr);
+  settings_panel = nullptr;
+  loading_icon = nullptr;
+
+  main_view = make_canvas(scr, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, main_draw_cb);
+  lv_obj_add_event_cb(main_view, main_cb, LV_EVENT_CLICKED, NULL);
+  lbl_note = make_label(main_view, "", 0, 0, SCREEN_WIDTH - 16);
+  lv_obj_add_style(lbl_note, &st_raised, 0);
+  lv_obj_set_style_pad_all(lbl_note, 7, 0);
+  lv_obj_set_style_text_align(lbl_note, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_add_flag(lbl_note, LV_OBJ_FLAG_HIDDEN);
+
+  tick_cb(nullptr);
+  render_weather();
+}
+
+// ---------------------------------------------------------------- splash screens
+
+// Runs through the weather while the device connects. User data is the step.
+static void loading_draw_cb(lv_event_t* e)
+{
+  static const Sky SKIES[] = {{LOOK_PARTLY, 2, true, true},
+                              {LOOK_CLEAR, 0, true, true},
+                              {LOOK_CLOUDY, 3, false, true},
+                              {LOOK_RAIN, 2, false, true},
+                              {LOOK_SNOW, 2, false, true}};
+  lv_obj_t* obj = (lv_obj_t*)lv_event_get_target(e);
+  lv_area_t a;
+  lv_obj_get_coords(obj, &a);
+  backdrop = backdrop_plain;
+  STYLES[style_id].icon(lv_event_get_layer(e), a.x1, a.y1, lv_area_get_width(&a),
+                        SKIES[(intptr_t)lv_obj_get_user_data(obj) % 5]);
+}
+
+// Paints the splash in a color that white clouds stand out from
+static lv_obj_t* clear_to_splash()
+{
+  main_view = nullptr;
+  settings_panel = nullptr;
+  loading_icon = nullptr;
+  lv_obj_clean(lv_screen_active());
+  lv_obj_t* panel = make_panel(lv_screen_active(), nullptr);
+  if (style_id == STYLE_SKY)
+  {
+    lv_obj_set_style_bg_color(panel, pal.accent, 0);
+    lv_obj_set_style_text_color(panel, pal.on_accent, 0);
+  }
+  return panel;
+}
+
+static void loading_anim_cb(lv_timer_t* timer)
+{
+  if (!loading_icon)
+  {
+    lv_timer_delete(timer);
+    return;
+  }
+  lv_obj_set_user_data(loading_icon, (void*)((intptr_t)lv_obj_get_user_data(loading_icon) + 1));
+  lv_obj_invalidate(loading_icon);
+}
+
+static void show_loading_screen(const char* message, bool animate)
+{
+  lv_obj_t* panel = clear_to_splash();
+  lv_obj_t* icon = make_canvas(panel, 70, 70, 100, 100, loading_draw_cb);
+  lv_obj_t* lbl = make_label(panel, message, 0, 192, SCREEN_WIDTH);
+  lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
+  if (!animate)
+    return;
+  loading_icon = icon;
+  lv_timer_create(loading_anim_cb, 700, NULL);
+}
+
+static void show_wifi_setup_screen()
+{
+  lv_obj_t* panel = clear_to_splash();
+  make_canvas(panel, 95, 8, 50, 50, loading_draw_cb);
+  make_label(panel, tr().wifi_config, 12, 64, SCREEN_WIDTH - 24);
+}
+
+// ---------------------------------------------------------------- location dialog
+
+// Stock LVGL maps with ten letter keys per row, and one localized "Go" key for Enter and OK.
+#define KB(flags, width) ((lv_buttonmatrix_ctrl_t)((flags) | (width)))
+#define KEY KB(0, 2)
+#define KEYS_10 KEY, KEY, KEY, KEY, KEY, KEY, KEY, KEY, KEY, KEY
+#define KEYS_7 KEY, KEY, KEY, KEY, KEY, KEY, KEY
+#define KEY_ACTION(width) KB(LV_BUTTONMATRIX_CTRL_CHECKED, width)
+#define KEY_MODE(width) KB(LV_BUTTONMATRIX_CTRL_NO_REPEAT | LV_BUTTONMATRIX_CTRL_CLICK_TRIG, width)
+static char kb_go[8];
+
+// clang-format off
+static const char* const KB_MAP_LOWER[] = {
+    "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "\n",
+    "a", "s", "d", "f", "g", "h", "j", "k", "l", LV_SYMBOL_BACKSPACE, "\n",
+    "ABC", "z", "x", "c", "v", "b", "n", "m", kb_go, "\n",
+    "1#", LV_SYMBOL_KEYBOARD, LV_SYMBOL_LEFT, " ", LV_SYMBOL_RIGHT, ""};
+static const char* const KB_MAP_UPPER[] = {
+    "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "\n",
+    "A", "S", "D", "F", "G", "H", "J", "K", "L", LV_SYMBOL_BACKSPACE, "\n",
+    "abc", "Z", "X", "C", "V", "B", "N", "M", kb_go, "\n",
+    "1#", LV_SYMBOL_KEYBOARD, LV_SYMBOL_LEFT, " ", LV_SYMBOL_RIGHT, ""};
+static const char* const KB_MAP_SYMBOLS[] = {
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "\n",
+    "-", "_", ".", ",", ":", ";", "'", "\"", "/", "@", "\n",
+    "abc", "+", "&", "*", "=", "%", "!", "?", LV_SYMBOL_BACKSPACE, "\n",
+    LV_SYMBOL_KEYBOARD, LV_SYMBOL_LEFT, " ", LV_SYMBOL_RIGHT, kb_go, ""};
+// clang-format on
+static const lv_buttonmatrix_ctrl_t KB_CTRL_TEXT[] = {
+    KEYS_10,     KEYS_10,     KEY_MODE(3), KEYS_7,    KEY_ACTION(3),
+    KEY_MODE(3), KEY_MODE(3), KEY,         KB(0, 10), KEY};
+static const lv_buttonmatrix_ctrl_t KB_CTRL_SYMBOLS[] = {
+    KEYS_10,     KEYS_10, KEY_MODE(3), KEYS_7, KB(0, 3),
+    KEY_MODE(3), KEY,     KB(0, 10),   KEY,    KEY_ACTION(3)};
+
+static String urlencode(const char* str)
+{
+  String encoded;
+  char buf[4];
+  for (; *str; str++)
+  {
+    if (isalnum((unsigned char)*str) || strchr("-_.~", *str))
+    {
+      encoded += *str;
+    }
+    else
+    {
+      snprintf(buf, sizeof(buf), "%%%02X", (unsigned char)*str);
       encoded += buf;
     }
   }
   return encoded;
 }
 
-static void update_clock(lv_timer_t* timer)
+// Parses straight from the socket: no copy of the body in RAM. HTTP/1.0 rules out chunked encoding.
+static bool fetch_json(const String& url, JsonDocument& doc, const JsonDocument& filter)
 {
-  struct tm timeinfo;
+  WiFiClient client;
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.begin(client, url);
+  const int status = http.GET();
+  bool ok = false;
+  if (status == HTTP_CODE_OK)
+  {
+    const DeserializationError err =
+        deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+    ok = !err;
+    if (err)
+      Serial.println(String("JSON parse failed (") + err.c_str() + ") on result from " + url);
+  }
+  else
+  {
+    Serial.println(String("HTTP GET failed (") + String(status) + ") at " + url);
+  }
+  http.end();
+  return ok;
+}
 
-  update_screen_behavior();
+// Shows a status ("...", "No results") in the empty results dropdown and disables Save
+static void show_results_status(const char* text)
+{
+  lv_dropdown_set_options(results_dropdown, "");
+  lv_dropdown_set_text(results_dropdown, text);
+  lv_obj_remove_flag(results_dropdown, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_state(btn_save_location, LV_STATE_DISABLED);
+}
 
-  if (!getLocalTime(&timeinfo))
+static String place_name(JsonObject place)
+{
+  String name = place["name"].as<const char*>();
+  if (place["admin1"].is<const char*>())
+  {
+    name += ", ";
+    name += place["admin1"].as<const char*>();
+  }
+  return name;
+}
+
+static void search_location(const char* query)
+{
+  show_results_status("...");
+  lv_refr_now(nullptr);  // the request below blocks the UI
+
+  JsonDocument filter;
+  JsonObject wanted = filter["results"].add<JsonObject>();
+  wanted["name"] = wanted["admin1"] = wanted["latitude"] = wanted["longitude"] = true;
+
+  geo_doc.clear();
+  const String url = String("http://geocoding-api.open-meteo.com/v1/search?name=") +
+                     urlencode(query) + "&count=15";
+  const bool ok = fetch_json(url, geo_doc, filter);
+  JsonArray results = geo_doc["results"].as<JsonArray>();
+  if (!ok || results.size() == 0)
+  {
+    show_results_status("No results");
     return;
+  }
+  Serial.println("Completed location search at open-meteo: " + url);
 
-  const LocalizedStrings* strings = get_strings(current_language);
-  char buf[16];
-  if (use_24_hour)
+  String options;
+  for (JsonObject place : results)
   {
-    snprintf(buf, sizeof(buf), "%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min);
+    if (options.length())
+      options += "\n";
+    options += place_name(place);
   }
-  else
-  {
-    int hour = timeinfo.tm_hour % 12;
-    if (hour == 0)
-      hour = 12;
-    const char* ampm = (timeinfo.tm_hour < 12) ? strings->am : strings->pm;
-    snprintf(buf, sizeof(buf), "%d:%02d%s", hour, timeinfo.tm_min, ampm);
-  }
-  lv_label_set_text(lbl_clock, buf);
-
-  if (WiFi.status() == WL_CONNECTED)
-  {
-    int32_t rssi = WiFi.RSSI();
-    int bars = 0;
-    if (rssi >= -50)
-      bars = 4;
-    else if (rssi >= -60)
-      bars = 3;
-    else if (rssi >= -70)
-      bars = 2;
-    else if (rssi >= -80)
-      bars = 1;
-
-    for (int i = 0; i < 4; i++)
-    {
-      lv_color_t col = (i < bars) ? lv_color_hex(0xb9ecff)   // active: light blue
-                                  : lv_color_hex(0x4a7a99);  // inactive: muted blue
-      lv_obj_set_style_bg_color(wifi_bars[i], col, 0);
-    }
-    lv_obj_clear_flag(wifi_container, LV_OBJ_FLAG_HIDDEN);
-  }
-  else
-  {
-    // Show an X or just dim all bars
-    for (int i = 0; i < 4; i++) lv_obj_set_style_bg_color(wifi_bars[i], lv_color_hex(0xff4444), 0);
-  }
+  lv_dropdown_set_text(results_dropdown, nullptr);  // show the selected result again
+  lv_dropdown_set_options(results_dropdown, options.c_str());
+  lv_dropdown_set_selected(results_dropdown, 0);
+  lv_obj_add_flag(results_dropdown, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_remove_state(btn_save_location, LV_STATE_DISABLED);
 }
 
-static void ta_event_cb(lv_event_t* e)
+static void keyboard_cb(lv_event_t* e)
 {
-  lv_obj_t* ta = (lv_obj_t*)lv_event_get_target(e);
-  lv_obj_t* kb = (lv_obj_t*)lv_event_get_user_data(e);
-
-  // Reset settings timeout when user interacts with location window
-  reset_settings_timeout();
-
-  // Show keyboard
-  lv_keyboard_set_textarea(kb, ta);
-  lv_obj_move_foreground(kb);
-  lv_obj_clear_flag(kb, LV_OBJ_FLAG_HIDDEN);
-}
-
-static void kb_event_cb(lv_event_t* e)
-{
-  lv_obj_t* kb = static_cast<lv_obj_t*>(lv_event_get_target(e));
-  lv_obj_add_flag((lv_obj_t*)lv_event_get_target(e), LV_OBJ_FLAG_HIDDEN);
-
-  if (lv_event_get_code(e) == LV_EVENT_READY)
+  const uint32_t id = lv_buttonmatrix_get_selected_button(keyboard);
+  const bool go = id != LV_BUTTONMATRIX_BUTTON_NONE &&
+                  strcmp(lv_buttonmatrix_get_button_text(keyboard, id), kb_go) == 0;
+  if (lv_event_get_code(e) == LV_EVENT_VALUE_CHANGED && !go)
   {
-    // Reset settings timeout again when user performs a search
-    reset_settings_timeout();
-
-    const char* loc = lv_textarea_get_text(loc_ta);
-    if (strlen(loc) > 0)
-    {
-      do_geocode_query(loc);
-    }
-  }
-}
-
-static void ta_defocus_cb(lv_event_t* e)
-{
-  lv_obj_add_flag((lv_obj_t*)lv_event_get_user_data(e), LV_OBJ_FLAG_HIDDEN);
-}
-
-void touchscreen_read(lv_indev_t* indev, lv_indev_data_t* data)
-{
-  if (touchscreen.tirqTouched() && touchscreen.touched())
-  {
-    // If we're still in the post-wakeup ignore window, discard touch
-    if (millis() < ignore_touch_until)
-    {
-      data->state = LV_INDEV_STATE_RELEASED;
-      return;
-    }
-    TS_Point p = touchscreen.getPoint();
-
-    x = map(p.x, 200, 3700, 1, SCREEN_WIDTH);
-    y = map(p.y, 240, 3800, 1, SCREEN_HEIGHT);
-    z = p.z;
-
-    // Update last interaction time for auto-off
-    last_interaction_ms = millis();
-
-    // Handle touch with the screen off
-    if (screen_off_active)
-    {
-      screen_off_active = false;
-      temp_screen_wakeup_active = true;
-
-      // Apply appropriate brightness
-      if (use_night_mode && night_mode_should_be_active())
-      {
-        analogWrite(LCD_BACKLIGHT_PIN, prefs.getUInt("nightBrightness", 64));
-      }
-      else
-      {
-        analogWrite(LCD_BACKLIGHT_PIN, prefs.getUInt("dayBrightness", 128));
-      }
-
-      // Set timer to turn screen off after inactivity
-      if (temp_screen_wakeup_timer)
-      {
-        lv_timer_del(temp_screen_wakeup_timer);
-      }
-      temp_screen_wakeup_timer =
-          lv_timer_create(handle_temp_screen_wakeup_timeout, screenOffTimeout * 1000UL, NULL);
-      lv_timer_set_repeat_count(temp_screen_wakeup_timer, 1);
-      Serial.println(String("Woke up screen. Setting timer to turn off screen after ") +
-                     String(screenOffTimeout) + " seconds of inactivity.");
-
-      // Ignore this touch event and any further touches for 500ms
-      ignore_touch_until = millis() + 500;
-      data->state = LV_INDEV_STATE_RELEASED;
-      return;
-    }
-
-    data->state = LV_INDEV_STATE_PRESSED;
-    data->point.x = x;
-    data->point.y = y;
-  }
-  else
-  {
-    data->state = LV_INDEV_STATE_RELEASED;
-  }
-}
-
-void setup()
-{
-  Serial.begin(115200);
-  delay(100);
-
-  TFT_eSPI tft = TFT_eSPI();
-  tft.init();
-  tft.fillScreen(TFT_BLACK);
-  pinMode(LCD_BACKLIGHT_PIN, OUTPUT);
-  analogWrite(LCD_BACKLIGHT_PIN, 0);
-
-  lv_init();
-
-  touchscreenSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
-  touchscreen.begin(touchscreenSPI);
-  touchscreen.setRotation(0);
-
-  lv_display_t* disp = lv_tft_espi_create(SCREEN_WIDTH, SCREEN_HEIGHT, draw_buf, sizeof(draw_buf));
-  lv_indev_t* indev = lv_indev_create();
-  lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
-  lv_indev_set_read_cb(indev, touchscreen_read);
-
-  prefs.begin("weather", false);
-  String lat = prefs.getString("latitude", LATITUDE_DEFAULT);
-  lat.toCharArray(latitude, sizeof(latitude));
-  String lon = prefs.getString("longitude", LONGITUDE_DEFAULT);
-  lon.toCharArray(longitude, sizeof(longitude));
-  use_fahrenheit = prefs.getBool("useFahrenheit", false);
-  location = prefs.getString("location", LOCATION_DEFAULT);
-  use_night_mode = prefs.getBool("useNightMode", false);
-  uint32_t brightness = prefs.getUInt("dayBrightness", 255);
-  use_24_hour = prefs.getBool("use24Hour", false);
-  current_language = (Language)prefs.getUInt("language", LANG_EN);
-  use_screen_off = prefs.getBool("useScreenOff", false);
-  screenOffTimeout = prefs.getUInt(
-      "scrOffTimeout", SCREEN_TIMEOUTS[sizeof(SCREEN_TIMEOUTS) / sizeof(SCREEN_TIMEOUTS[0]) / 2]);
-
-  // Show loading screen immediately - it stays up until weather data is ready
-  show_loading_screen(get_strings(current_language)->wifi_connecting);
-  analogWrite(LCD_BACKLIGHT_PIN, brightness);
-  flush_wifi_splashscreen(300);
-
-  // WiFi connect
-  WiFi.mode(WIFI_STA);
-  WiFi.persistent(true);
-  WiFi.setAutoReconnect(true);
-  if (WiFi.SSID().length() > 0)
-    WiFi.begin(WiFi.SSID().c_str(), WiFi.psk().c_str());
-  else
-    WiFi.begin();
-
-  uint32_t wifi_start = millis();
-  bool connected = false;
-  while (millis() - wifi_start < 8000)
-  {
-    lv_tick_inc(5);
-    lv_timer_handler();
-    delay(5);
-    if (WiFi.status() == WL_CONNECTED)
-    {
-      connected = true;
-      break;
-    }
-  }
-
-  if (!connected)
-  {
-    WiFiManager wm;
-    wm.setAPCallback(apModeCallback);
-    wm.setTimeout(20);
-    wm.autoConnect(DEFAULT_CAPTIVE_SSID);
-  }
-
-  // Apply night mode
-  if (use_night_mode && night_mode_should_be_active())
-  {
-    analogWrite(LCD_BACKLIGHT_PIN, prefs.getUInt("nightBrightness", 128));
-    night_mode_active = true;
-  }
-
-  // Update loading label to "Updating weather..." before the blocking HTTP call
-  lv_obj_t* scr = lv_scr_act();
-  uint32_t child_count = lv_obj_get_child_count(scr);
-  for (uint32_t i = 0; i < child_count; i++)
-  {
-    lv_obj_t* child = lv_obj_get_child(scr, i);
-    if (lv_obj_check_type(child, &lv_label_class))
-    {
-      lv_label_set_text(child, get_strings(current_language)->weather_updating);
-      break;
-    }
-  }
-  for (int i = 0; i < 10; i++)
-  {
-    lv_tick_inc(5);
-    lv_timer_handler();
-    delay(5);
-  }
-
-  fetch_and_update_weather();  // sets configTime only, labels are null so UI update skipped
-
-  lv_timer_create(update_clock, 1000, NULL);
-  create_ui();
-  update_clock(NULL);
-
-  fetch_and_update_weather();  // labels now exist, populates UI with real data
-
-  // First paint — main screen appears with real data already in place
-  for (int i = 0; i < 20; i++)
-  {
-    lv_tick_inc(5);
-    lv_timer_handler();
-    delay(5);
-  }
-}
-
-void flush_wifi_splashscreen(uint32_t ms)
-{
-  uint32_t start = millis();
-  while (millis() - start < ms)
-  {
-    lv_tick_inc(5);
-    lv_timer_handler();
-    delay(5);
-  }
-}
-
-void apModeCallback(WiFiManager* mgr)
-{
-  wifi_splash_screen();
-  flush_wifi_splashscreen();
-}
-
-void loop()
-{
-  lv_timer_handler();
-  static uint32_t last_weather_update = millis();
-  static uint32_t last_screen_update = last_weather_update;
-  uint32_t now = millis();
-
-  // Update weather data periodically (every 10 minutes)
-  if (now - last_weather_update >= WEATHER_UPDATE_INTERVAL)
-  {
-    fetch_and_update_weather();
-    last_weather_update = now;
-  }
-
-  // Update the screen behavior (night mode, auto-off)
-  if (now - last_screen_update >= SCREEN_UPDATE_INTERVAL)
-  {
-    update_screen_behavior();
-    last_screen_update = now;
-  }
-
-  lv_tick_inc(5);
-  delay(5);
-}
-
-void wifi_splash_screen()
-{
-  lv_obj_t* scr = lv_scr_act();
-  lv_obj_clean(scr);
-  lv_obj_set_style_bg_color(scr, lv_color_hex(0x4c8cb9), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_grad_color(scr, lv_color_hex(0xa6cdec), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-
-  const LocalizedStrings* strings = get_strings(current_language);
-  lv_obj_t* lbl = lv_label_create(scr);
-  lv_label_set_text(lbl, strings->wifi_config);
-  lv_obj_set_style_text_font(lbl, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_text_color(lbl, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-  lv_obj_center(lbl);
-  lv_scr_load(scr);
-}
-
-void create_ui()
-{
-  spinner_arc = nullptr;
-  if (spinner_timer)
-  {
-    lv_timer_del(spinner_timer);
-    spinner_timer = nullptr;
-  }
-  lv_obj_t* scr = lv_scr_act();
-  lv_obj_clean(scr);
-
-  lv_obj_set_style_bg_color(scr, lv_color_hex(0x4c8cb9), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_grad_color(scr, lv_color_hex(0xa6cdec), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-
-  // Disable scrolling on main screen
-  lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
-
-  // Trigger settings screen on touch
-  lv_obj_add_event_cb(scr, screen_event_cb, LV_EVENT_CLICKED, NULL);
-
-  img_today_icon = lv_img_create(scr);
-  lv_img_set_src(img_today_icon, &image_partly_cloudy);
-  lv_obj_set_size(img_today_icon, 100, 100);
-  lv_obj_align(img_today_icon, LV_ALIGN_TOP_LEFT, 10, 28);
-  lv_obj_move_foreground(img_today_icon);
-
-  static lv_style_t default_label_style;
-  lv_style_init(&default_label_style);
-  lv_style_set_text_color(&default_label_style, lv_color_hex(0xFFFFFF));
-  lv_style_set_text_opa(&default_label_style, LV_OPA_COVER);
-
-  const LocalizedStrings* strings = get_strings(current_language);
-
-  lbl_today_temp = lv_label_create(scr);
-  lv_label_set_text(lbl_today_temp, strings->temp_placeholder);
-  lv_obj_set_style_text_font(lbl_today_temp, get_font_42(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_add_style(lbl_today_temp, &default_label_style, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_today_temp, img_today_icon, LV_ALIGN_OUT_RIGHT_MID, 10, -12);
-
-  lbl_today_feels_like = lv_label_create(scr);
-  lv_label_set_text(lbl_today_feels_like, strings->feels_like_temp);
-  lv_obj_set_style_text_font(lbl_today_feels_like, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_text_color(lbl_today_feels_like, lv_color_hex(0xe4ffff),
-                              LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_today_feels_like, lbl_today_temp, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
-
-  lbl_forecast = lv_label_create(scr);
-  lv_label_set_text(lbl_forecast, strings->seven_day_forecast);
-  lv_obj_set_style_text_font(lbl_forecast, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_text_color(lbl_forecast, lv_color_hex(0xe4ffff),
-                              LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align(lbl_forecast, LV_ALIGN_TOP_LEFT, 10, 120);
-
-  box_daily = lv_obj_create(scr);
-  lv_obj_set_size(box_daily, 220, 180);
-  lv_obj_align(box_daily, LV_ALIGN_TOP_LEFT, 10, 135);
-  lv_obj_set_style_bg_color(box_daily, lv_color_hex(0x5e9bc8), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_opa(box_daily, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_radius(box_daily, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_border_width(box_daily, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_clear_flag(box_daily, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_scrollbar_mode(box_daily, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_set_style_pad_all(box_daily, 10, LV_PART_MAIN);
-  lv_obj_set_style_pad_gap(box_daily, 0, LV_PART_MAIN);
-  lv_obj_add_event_cb(box_daily, daily_cb, LV_EVENT_CLICKED, NULL);
-
-  for (int i = 0; i < 7; i++)
-  {
-    lbl_daily_day[i] = lv_label_create(box_daily);
-    lbl_daily_high[i] = lv_label_create(box_daily);
-    lbl_daily_low[i] = lv_label_create(box_daily);
-    img_daily[i] = lv_img_create(box_daily);
-
-    lv_obj_add_style(lbl_daily_day[i], &default_label_style, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(lbl_daily_day[i], get_font_16(), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(lbl_daily_day[i], LV_ALIGN_TOP_LEFT, 2, i * 24);
-
-    lv_obj_add_style(lbl_daily_high[i], &default_label_style, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(lbl_daily_high[i], get_font_16(), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(lbl_daily_high[i], LV_ALIGN_TOP_RIGHT, 0, i * 24);
-
-    lv_label_set_text(lbl_daily_low[i], "");
-    lv_obj_set_style_text_color(lbl_daily_low[i], lv_color_hex(0xb9ecff),
-                                LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(lbl_daily_low[i], get_font_16(), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(lbl_daily_low[i], LV_ALIGN_TOP_RIGHT, -50, i * 24);
-
-    lv_img_set_src(img_daily[i], &icon_partly_cloudy);
-    lv_obj_align(img_daily[i], LV_ALIGN_TOP_LEFT, 72, i * 24);
-  }
-
-  box_hourly = lv_obj_create(scr);
-  lv_obj_set_size(box_hourly, 220, 180);
-  lv_obj_align(box_hourly, LV_ALIGN_TOP_LEFT, 10, 135);
-  lv_obj_set_style_bg_color(box_hourly, lv_color_hex(0x5e9bc8), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_opa(box_hourly, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_radius(box_hourly, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_border_width(box_hourly, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_clear_flag(box_hourly, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_scrollbar_mode(box_hourly, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_set_style_pad_all(box_hourly, 10, LV_PART_MAIN);
-  lv_obj_set_style_pad_gap(box_hourly, 0, LV_PART_MAIN);
-  lv_obj_add_event_cb(box_hourly, hourly_cb, LV_EVENT_CLICKED, NULL);
-
-  for (int i = 0; i < 7; i++)
-  {
-    lbl_hourly[i] = lv_label_create(box_hourly);
-    lbl_precipitation_probability[i] = lv_label_create(box_hourly);
-    lbl_hourly_temp[i] = lv_label_create(box_hourly);
-    img_hourly[i] = lv_img_create(box_hourly);
-
-    lv_obj_add_style(lbl_hourly[i], &default_label_style, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(lbl_hourly[i], get_font_16(), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(lbl_hourly[i], LV_ALIGN_TOP_LEFT, 2, i * 24);
-
-    lv_obj_add_style(lbl_hourly_temp[i], &default_label_style, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(lbl_hourly_temp[i], get_font_16(), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(lbl_hourly_temp[i], LV_ALIGN_TOP_RIGHT, 0, i * 24);
-
-    lv_label_set_text(lbl_precipitation_probability[i], "");
-    lv_obj_set_style_text_color(lbl_precipitation_probability[i], lv_color_hex(0xb9ecff),
-                                LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_text_font(lbl_precipitation_probability[i], get_font_16(),
-                               LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(lbl_precipitation_probability[i], LV_ALIGN_TOP_RIGHT, -55, i * 24);
-
-    lv_img_set_src(img_hourly[i], &icon_partly_cloudy);
-    lv_obj_align(img_hourly[i], LV_ALIGN_TOP_LEFT, 72, i * 24);
-  }
-
-  lv_obj_add_flag(box_hourly, LV_OBJ_FLAG_HIDDEN);
-
-  // Create clock label in the top-left corner
-  lbl_clock = lv_label_create(scr);
-  lv_obj_set_style_text_font(lbl_clock, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_text_color(lbl_clock, lv_color_hex(0xb9ecff), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_label_set_text(lbl_clock, "00:00");
-  lv_obj_align(lbl_clock, LV_ALIGN_TOP_LEFT, 10, 8);
-
-  wifi_container = lv_obj_create(scr);
-  lv_obj_set_size(wifi_container, 22, 16);
-  lv_obj_set_style_pad_all(wifi_container, 0, LV_PART_MAIN);
-  lv_obj_set_style_bg_opa(wifi_container, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_border_width(wifi_container, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align(wifi_container, LV_ALIGN_TOP_RIGHT, -6, 6);
-  lv_obj_clear_flag(wifi_container, LV_OBJ_FLAG_SCROLLABLE);
-
-  for (int i = 0; i < 4; i++)
-  {
-    wifi_bars[i] = lv_obj_create(wifi_container);
-    int bar_h = 4 + i * 3;
-    lv_obj_set_size(wifi_bars[i], 4, bar_h);
-    lv_obj_set_pos(wifi_bars[i], i * 5, 16 - bar_h);
-    lv_obj_set_style_radius(wifi_bars[i], 1, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_border_width(wifi_bars[i], 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_pad_all(wifi_bars[i], 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_color(wifi_bars[i], lv_color_hex(0xb9ecff),
-                              LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_set_style_bg_opa(wifi_bars[i], LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-  }
-}
-
-static void spinner_timer_cb(lv_timer_t* timer)
-{
-  if (!spinner_arc)
+    lv_keyboard_def_event_cb(e);
     return;
-  spinner_angle = (spinner_angle + 4) % 360;
-  lv_arc_set_rotation(spinner_arc, spinner_angle);  // rotate the arc segment, don't fill it
+  }
+  lv_obj_add_flag(keyboard, LV_OBJ_FLAG_HIDDEN);  // Go or the hide key
+  const char* query = lv_textarea_get_text(location_input);
+  if (go && query[0])
+    search_location(query);
 }
 
-void show_loading_screen(const char* message)
+static void location_input_cb(lv_event_t* e)
 {
-  lv_obj_t* scr = lv_scr_act();
-  lv_obj_clean(scr);
-  lv_obj_set_style_bg_color(scr, lv_color_hex(0x4c8cb9), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_grad_color(scr, lv_color_hex(0xa6cdec), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-
-  spinner_angle = 0;
-
-  spinner_arc = lv_arc_create(scr);
-  lv_obj_set_size(spinner_arc, 50, 50);
-  lv_obj_align(spinner_arc, LV_ALIGN_CENTER, 0, -20);
-  lv_arc_set_angles(spinner_arc, 0, 90);      // fixed 90-degree arc segment
-  lv_arc_set_bg_angles(spinner_arc, 0, 360);  // full background ring
-  lv_arc_set_rotation(spinner_arc, 0);        // start rotation at 0
-  lv_obj_remove_style(spinner_arc, NULL, LV_PART_KNOB);
-  lv_obj_clear_flag(spinner_arc, LV_OBJ_FLAG_CLICKABLE);
-  lv_obj_set_style_arc_color(spinner_arc, lv_color_white(), LV_PART_INDICATOR);
-  lv_obj_set_style_arc_width(spinner_arc, 4, LV_PART_INDICATOR);
-  lv_obj_set_style_arc_color(spinner_arc, lv_color_hex(0x6aafd4), LV_PART_MAIN);
-  lv_obj_set_style_arc_width(spinner_arc, 4, LV_PART_MAIN);
-
-  if (spinner_timer)
+  if (lv_event_get_code(e) == LV_EVENT_CLICKED)
   {
-    lv_timer_del(spinner_timer);
-    spinner_timer = nullptr;
+    lv_keyboard_set_textarea(keyboard, location_input);
+    lv_obj_remove_flag(keyboard, LV_OBJ_FLAG_HIDDEN);
   }
-  spinner_timer = lv_timer_create(spinner_timer_cb, 16, NULL);
-
-  lv_obj_t* lbl = lv_label_create(scr);
-  lv_label_set_text(lbl, message);
-  lv_obj_set_style_text_font(lbl, get_font_16(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_text_color(lbl, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 40);
+  else if (lv_event_get_code(e) == LV_EVENT_DEFOCUSED)
+    lv_obj_add_flag(keyboard, LV_OBJ_FLAG_HIDDEN);
 }
 
-void populate_results_dropdown()
+static void close_panel_cb(lv_event_t* e)
 {
-  dd_opts[0] = '\0';
-  for (JsonObject item : geoResults)
-  {
-    strcat(dd_opts, item["name"].as<const char*>());
-    if (item["admin1"])
-    {
-      strcat(dd_opts, ", ");
-      strcat(dd_opts, item["admin1"].as<const char*>());
-    }
-
-    strcat(dd_opts, "\n");
-  }
-
-  if (geoResults.size() > 0)
-  {
-    lv_dropdown_set_options_static(results_dd, dd_opts);
-    lv_dropdown_set_selected(results_dd, 0);
-    lv_obj_add_flag(results_dd, LV_OBJ_FLAG_CLICKABLE);
-
-    // Enable and style save button when results are available
-    set_button_enabled(btn_close_loc, true);
-
-    // Force the callback to account for default first selection
-    location_dropdown_change_cb(nullptr);
-  }
+  lv_obj_delete_async(lv_obj_get_parent((lv_obj_t*)lv_event_get_target(e)));
 }
 
-static void location_dropdown_change_cb(lv_event_t* e)
+static void close_settings()
+{
+  if (settings_panel)
+    lv_obj_delete_async(settings_panel);
+  settings_panel = nullptr;
+}
+
+static void close_settings_cb(lv_event_t* e)
 {
   (void)e;
-
-  // Enable save button when a location is selected
-  if (btn_close_loc && results_dd)
-  {
-    uint16_t idx = lv_dropdown_get_selected(results_dd);
-    set_button_enabled(btn_close_loc, idx < geoResults.size());
-  }
+  close_settings();
 }
 
-static void location_save_event_cb(lv_event_t* e)
+static void save_location_cb(lv_event_t* e)
 {
-  JsonArray* pres = static_cast<JsonArray*>(lv_event_get_user_data(e));
-  uint16_t idx = lv_dropdown_get_selected(results_dd);
-
-  JsonObject obj = (*pres)[idx];
-  double lat = obj["latitude"].as<double>();
-  double lon = obj["longitude"].as<double>();
-
-  snprintf(latitude, sizeof(latitude), "%.6f", lat);
-  snprintf(longitude, sizeof(longitude), "%.6f", lon);
+  (void)e;
+  JsonObject place = geo_doc["results"][lv_dropdown_get_selected(results_dropdown)];
+  if (place.isNull())
+    return;
+  snprintf(latitude, sizeof(latitude), "%.6f", place["latitude"].as<double>());
+  snprintf(longitude, sizeof(longitude), "%.6f", place["longitude"].as<double>());
+  location = place_name(place);
   prefs.putString("latitude", latitude);
   prefs.putString("longitude", longitude);
+  prefs.putString("location", location);
+  geo_doc.clear();
 
-  String opts;
-  const char* name = obj["name"];
-  const char* admin = obj["admin1"];
-  const char* country = obj["country_code"];
-  opts += name;
-  if (admin)
-  {
-    opts += ", ";
-    opts += admin;
-  }
-
-  prefs.putString("location", opts);
-  location = prefs.getString("location");
-
-  // Re‐fetch weather immediately
-  lv_label_set_text(lbl_loc, opts.c_str());
+  weather.valid = false;  // it belongs to the old place
   fetch_and_update_weather();
-
-  lv_obj_del(location_win);
-  location_win = nullptr;
-
-  // Close settings window after location is saved
-  close_settings_window();
+  close_settings();
 }
 
-static void location_cancel_event_cb(lv_event_t* e)
+static void create_location_dialog(lv_event_t* e)
 {
-  lv_obj_del(location_win);
-  location_win = nullptr;
+  (void)e;
+  lv_obj_t* panel = make_panel(settings_panel, tr().change_location);
+  make_label(panel, tr().city, 10, 38);
+  location_input = lv_textarea_create(panel);
+  lv_textarea_set_one_line(location_input, true);
+  lv_textarea_set_placeholder_text(location_input, tr().city_placeholder);
+  lv_obj_set_width(location_input, SCREEN_WIDTH - 20);
+  lv_obj_set_pos(location_input, 10, 58);
+  lv_obj_add_event_cb(location_input, location_input_cb, LV_EVENT_ALL, NULL);
+
+  make_label(panel, tr().search_results, 10, 98);
+  results_dropdown = make_dropdown(panel, SCREEN_WIDTH - 20, "", 0, NULL);
+  lv_obj_set_pos(results_dropdown, 10, 118);
+
+  make_button(panel, tr().cancel, 10, 272, 105, close_panel_cb);
+  btn_save_location = make_button(panel, tr().save, 125, 272, 105, save_location_cb, true);
+  show_results_status("");
+
+  keyboard = lv_keyboard_create(panel);
+  strlcpy(kb_go, tr().kb_go, sizeof(kb_go));
+  lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_TEXT_LOWER, KB_MAP_LOWER, KB_CTRL_TEXT);
+  lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_TEXT_UPPER, KB_MAP_UPPER, KB_CTRL_TEXT);
+  lv_keyboard_set_map(keyboard, LV_KEYBOARD_MODE_SPECIAL, KB_MAP_SYMBOLS, KB_CTRL_SYMBOLS);
+  lv_obj_remove_event_cb(keyboard, lv_keyboard_def_event_cb);
+  lv_obj_add_event_cb(keyboard, keyboard_cb, LV_EVENT_VALUE_CHANGED, NULL);
+  lv_obj_add_event_cb(keyboard, keyboard_cb, LV_EVENT_CANCEL, NULL);
+  lv_obj_add_flag(keyboard, LV_OBJ_FLAG_HIDDEN);
 }
 
-static void screen_event_cb(lv_event_t* e) { create_settings_window(); }
+// ---------------------------------------------------------------- settings
 
-void daily_cb(lv_event_t* e)
+static void reset_wifi_cb(lv_event_t* e)
 {
-  const LocalizedStrings* strings = get_strings(current_language);
-  lv_obj_add_flag(box_daily, LV_OBJ_FLAG_HIDDEN);
-  lv_label_set_text(lbl_forecast, strings->hourly_forecast);
-  lv_obj_clear_flag(box_hourly, LV_OBJ_FLAG_HIDDEN);
-}
-
-void hourly_cb(lv_event_t* e)
-{
-  const LocalizedStrings* strings = get_strings(current_language);
-  lv_obj_add_flag(box_hourly, LV_OBJ_FLAG_HIDDEN);
-  lv_label_set_text(lbl_forecast, strings->seven_day_forecast);
-  lv_obj_clear_flag(box_daily, LV_OBJ_FLAG_HIDDEN);
-}
-
-static void reset_wifi_event_handler(lv_event_t* e)
-{
-  const LocalizedStrings* strings = get_strings(current_language);
-  lv_obj_t* mbox = lv_msgbox_create(lv_scr_act());
-  lv_obj_clear_flag(mbox, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t* title = lv_msgbox_add_title(mbox, strings->reset);
-  lv_obj_set_style_margin_left(title, 10, 0);
-  lv_obj_set_style_text_font(title, get_font_16(), 0);
-
-  lv_obj_t* text = lv_msgbox_add_text(mbox, strings->reset_confirmation);
-  lv_obj_set_style_text_font(text, get_font_12(), 0);
-  lv_msgbox_add_close_button(mbox);
-
-  lv_obj_t* btn_no = lv_msgbox_add_footer_button(mbox, strings->cancel);
-  lv_obj_set_style_text_font(btn_no, get_font_12(), 0);
-  lv_obj_t* btn_yes = lv_msgbox_add_footer_button(mbox, strings->reset);
-  lv_obj_set_style_text_font(btn_yes, get_font_12(), 0);
-
-  lv_obj_set_style_bg_color(btn_yes, lv_palette_main(LV_PALETTE_RED),
-                            LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_color(btn_yes, lv_palette_darken(LV_PALETTE_RED, 1),
-                            LV_PART_MAIN | LV_STATE_PRESSED);
-  lv_obj_set_style_text_color(btn_yes, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
-
-  lv_obj_set_width(mbox, 230);
-  lv_obj_center(mbox);
-
-  lv_obj_set_style_border_width(mbox, 2, LV_PART_MAIN);
-  lv_obj_set_style_border_color(mbox, lv_color_black(), LV_PART_MAIN);
-  lv_obj_set_style_border_opa(mbox, LV_OPA_COVER, LV_PART_MAIN);
-  lv_obj_set_style_radius(mbox, 4, LV_PART_MAIN);
-
-  lv_obj_add_event_cb(btn_yes, reset_confirm_yes_cb, LV_EVENT_CLICKED, mbox);
-  lv_obj_add_event_cb(btn_no, reset_confirm_no_cb, LV_EVENT_CLICKED, mbox);
-}
-
-static void reset_confirm_yes_cb(lv_event_t* e)
-{
-  lv_obj_t* mbox = (lv_obj_t*)lv_event_get_user_data(e);
+  (void)e;
   Serial.println("Clearing Wi-Fi creds and rebooting");
   WiFiManager wm;
   wm.resetSettings();
@@ -971,946 +2092,521 @@ static void reset_confirm_yes_cb(lv_event_t* e)
   esp_restart();
 }
 
-static void reset_confirm_no_cb(lv_event_t* e)
-{
-  lv_obj_t* mbox = (lv_obj_t*)lv_event_get_user_data(e);
-  lv_obj_del(mbox);
-}
-
-static void change_location_event_cb(lv_event_t* e)
-{
-  if (location_win)
-    return;
-
-  create_location_dialog();
-}
-
-void create_location_dialog()
-{
-  const LocalizedStrings* strings = get_strings(current_language);
-  location_win = lv_win_create(lv_scr_act());
-  lv_obj_clear_flag(location_win, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_t* title = lv_win_add_title(location_win, strings->change_location);
-  lv_obj_t* header = lv_win_get_header(location_win);
-  lv_obj_set_style_height(header, 30, 0);
-  lv_obj_set_style_text_font(title, get_font_16(), 0);
-  lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
-  lv_obj_set_size(location_win, 240, 320);
-  lv_obj_center(location_win);
-
-  lv_obj_t* cont = lv_win_get_content(location_win);
-  lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_clear_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_t* lbl = lv_label_create(cont);
-  lv_label_set_text(lbl, strings->city);
-  lv_obj_set_style_text_font(lbl, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 5, 5);
-
-  loc_ta = lv_textarea_create(cont);
-  lv_textarea_set_one_line(loc_ta, true);
-  lv_textarea_set_placeholder_text(loc_ta, strings->city_placeholder);
-  lv_obj_set_width(loc_ta, 212);
-  lv_obj_align_to(loc_ta, lbl, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
-
-  lv_obj_add_event_cb(loc_ta, ta_event_cb, LV_EVENT_CLICKED, kb);
-  lv_obj_add_event_cb(loc_ta, ta_defocus_cb, LV_EVENT_DEFOCUSED, kb);
-
-  lv_obj_t* lbl2 = lv_label_create(cont);
-  lv_label_set_text(lbl2, strings->search_results);
-  lv_obj_set_style_text_font(lbl2, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl2, loc_ta, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 10);
-
-  results_dd = lv_dropdown_create(cont);
-  lv_obj_set_width(results_dd, 212);
-  lv_obj_align_to(results_dd, lbl2, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
-
-  lv_obj_t* list = lv_dropdown_get_list(results_dd);
-  lv_obj_set_style_text_font(list, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-
-  lv_dropdown_set_options(results_dd, "");
-  lv_obj_clear_flag(results_dd, LV_OBJ_FLAG_CLICKABLE);
-
-  // Cancel button (left) - RED and enabled
-  lv_obj_t* btn_cancel_loc = lv_btn_create(cont);
-  lv_obj_set_size(btn_cancel_loc, 90, 36);
-  lv_obj_align(btn_cancel_loc, LV_ALIGN_BOTTOM_LEFT, 5, -5);
-  lv_obj_add_event_cb(btn_cancel_loc, location_cancel_event_cb, LV_EVENT_CLICKED, &geoResults);
-  lv_obj_set_style_bg_color(btn_cancel_loc, lv_palette_main(LV_PALETTE_RED),
-                            LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_opa(btn_cancel_loc, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_color(btn_cancel_loc, lv_palette_darken(LV_PALETTE_RED, 1),
-                            LV_PART_MAIN | LV_STATE_PRESSED);
-
-  lv_obj_t* lbl_cancel = lv_label_create(btn_cancel_loc);
-  lv_label_set_text(lbl_cancel, strings->cancel);
-  lv_obj_set_style_text_font(lbl_cancel, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_center(lbl_cancel);
-
-  // Save button (right) - disabled until dropdown selection changes
-  btn_close_loc = lv_btn_create(cont);
-  lv_obj_set_size(btn_close_loc, 90, 36);
-  lv_obj_align(btn_close_loc, LV_ALIGN_BOTTOM_RIGHT, -5, -5);
-  lv_obj_add_event_cb(btn_close_loc, location_save_event_cb, LV_EVENT_CLICKED, &geoResults);
-  lv_obj_add_event_cb(results_dd, location_dropdown_change_cb, LV_EVENT_VALUE_CHANGED, NULL);
-  set_button_enabled(btn_close_loc, false);
-  lv_obj_t* lbl_save = lv_label_create(btn_close_loc);
-  lv_label_set_text(lbl_save, strings->save);
-  lv_obj_set_style_text_font(lbl_save, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_center(lbl_save);
-}
-
-void create_settings_window()
-{
-  if (settings_win)
-    return;
-
-  settings_opened_ms = millis();
-  if (settings_timeout_timer)
-  {
-    lv_timer_del(settings_timeout_timer);
-    settings_timeout_timer = nullptr;
-  }
-  settings_timeout_timer = lv_timer_create(settings_timeout_callback, 1000, NULL);
-
-  const LocalizedStrings* strings = get_strings(current_language);
-  settings_win = lv_win_create(lv_scr_act());
-
-  lv_obj_t* header = lv_win_get_header(settings_win);
-  lv_obj_set_style_height(header, 30, 0);
-
-  lv_obj_t* title = lv_win_add_title(settings_win, strings->aura_settings);
-  lv_obj_set_style_text_font(title, get_font_16(), 0);
-  lv_obj_set_style_margin_left(title, 10, 0);
-
-  lv_obj_center(settings_win);
-  lv_obj_set_width(settings_win, 240);
-
-  lv_obj_t* cont = lv_win_get_content(settings_win);
-
-  lv_obj_t* tabview = lv_tabview_create(cont);
-  lv_obj_set_size(tabview, 220, 210);
-  lv_obj_align(tabview, LV_ALIGN_TOP_MID, 0, 0);
-
-  lv_obj_set_scrollbar_mode(settings_win, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_clear_flag(settings_win, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_set_scrollbar_mode(cont, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_clear_flag(cont, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_t* tab_btns = lv_tabview_get_tab_btns(tabview);
-  lv_obj_set_style_text_font(tab_btns, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_height(tab_btns, 30, LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_pad_all(tab_btns, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
-
-  lv_obj_t* tab_display = lv_tabview_add_tab(tabview, strings->tab_display);
-  lv_obj_t* tab_general = lv_tabview_add_tab(tabview, strings->tab_general);
-  lv_obj_set_scrollbar_mode(tabview, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_set_scrollbar_mode(tab_display, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_set_scrollbar_mode(tab_general, LV_SCROLLBAR_MODE_OFF);
-  lv_obj_clear_flag(tabview, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_clear_flag(tab_display, LV_OBJ_FLAG_SCROLLABLE);
-  lv_obj_clear_flag(tab_general, LV_OBJ_FLAG_SCROLLABLE);
-
-  lv_obj_add_event_cb(settings_win, settings_interaction_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_add_event_cb(tab_display, settings_interaction_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_add_event_cb(tab_general, settings_interaction_cb, LV_EVENT_CLICKED, NULL);
-
-  // Display tab contents
-  lv_obj_t* lbl_b = lv_label_create(tab_display);
-  lv_label_set_text(lbl_b, strings->day_brightness);
-  lv_obj_set_style_text_font(lbl_b, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align(lbl_b, LV_ALIGN_TOP_LEFT, 0, 5);
-
-  lv_obj_t* slider = lv_slider_create(tab_display);
-  lv_slider_set_range(slider, 1, 255);
-  uint32_t saved_b = prefs.getUInt("dayBrightness", 128);
-  lv_slider_set_value(slider, saved_b, LV_ANIM_OFF);
-  lv_obj_set_width(slider, 100);
-  lv_obj_align_to(slider, lbl_b, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
-
-  lv_obj_add_event_cb(
-      slider,
-      [](lv_event_t* e)
-      {
-        lv_obj_t* s = (lv_obj_t*)lv_event_get_target(e);
-        uint32_t v = lv_slider_get_value(s);
-        prefs.putUInt("dayBrightness", v);
-        if (!night_mode_active)
-        {
-          analogWrite(LCD_BACKLIGHT_PIN, v);
-        }
-      },
-      LV_EVENT_VALUE_CHANGED, NULL);
-
-  lv_obj_t* lbl_night_mode = lv_label_create(tab_display);
-  lv_label_set_text(lbl_night_mode, strings->use_night_mode);
-  lv_obj_set_style_text_font(lbl_night_mode, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_night_mode, lbl_b, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 20);
-
-  night_mode_switch = lv_switch_create(tab_display);
-  lv_obj_set_size(night_mode_switch, 40, 20);
-  lv_obj_align_to(night_mode_switch, lbl_night_mode, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
-  if (use_night_mode)
-    lv_obj_add_state(night_mode_switch, LV_STATE_CHECKED);
-  else
-    lv_obj_remove_state(night_mode_switch, LV_STATE_CHECKED);
-  lv_obj_add_event_cb(night_mode_switch, settings_event_handler, LV_EVENT_VALUE_CHANGED, NULL);
-
-  lv_obj_t* lbl_night_brightness = lv_label_create(tab_display);
-  lv_label_set_text(lbl_night_brightness, strings->night_brightness);
-  lv_obj_set_style_text_font(lbl_night_brightness, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_night_brightness, lbl_night_mode, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 24);
-
-  lv_obj_t* night_slider = lv_slider_create(tab_display);
-  lv_slider_set_range(night_slider, 1, 128);
-  uint32_t saved_night_b = prefs.getUInt("nightBrightness", 64);
-  lv_slider_set_value(night_slider, saved_night_b, LV_ANIM_OFF);
-  lv_obj_set_width(night_slider, 100);
-  lv_obj_align_to(night_slider, lbl_night_brightness, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
-
-  lv_obj_add_event_cb(
-      night_slider,
-      [](lv_event_t* e)
-      {
-        lv_obj_t* s = (lv_obj_t*)lv_event_get_target(e);
-        uint32_t v = lv_slider_get_value(s);
-        prefs.putUInt("nightBrightness", v);
-        if (night_mode_active)
-        {
-          analogWrite(LCD_BACKLIGHT_PIN, v);
-        }
-      },
-      LV_EVENT_VALUE_CHANGED, NULL);
-
-  lv_obj_t* lbl_screen_off = lv_label_create(tab_display);
-  lv_label_set_text(lbl_screen_off, strings->screen_off);
-  lv_obj_set_style_text_font(lbl_screen_off, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_screen_off, lbl_night_brightness, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 20);
-
-  screen_off_switch = lv_switch_create(tab_display);
-  lv_obj_set_size(screen_off_switch, 40, 20);
-  lv_obj_align_to(screen_off_switch, lbl_screen_off, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
-  if (use_screen_off)
-    lv_obj_add_state(screen_off_switch, LV_STATE_CHECKED);
-  else
-    lv_obj_remove_state(screen_off_switch, LV_STATE_CHECKED);
-  lv_obj_add_event_cb(screen_off_switch, settings_event_handler, LV_EVENT_VALUE_CHANGED, NULL);
-
-  lv_obj_t* lbl_timeout = lv_label_create(tab_display);
-  lv_label_set_text(lbl_timeout, strings->screen_timeout);
-  lv_obj_set_style_text_font(lbl_timeout, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_timeout, lbl_screen_off, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 24);
-
-  timeout_dropdown = lv_dropdown_create(tab_display);
-  char timeout_opts[64];
-  timeout_opts[0] = '\0';
-  size_t num_timeouts = sizeof(SCREEN_TIMEOUTS) / sizeof(SCREEN_TIMEOUTS[0]);
-  uint8_t current_index = num_timeouts / 2;
-  for (size_t i = 0; i < num_timeouts; ++i)
-  {
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%u %s", (unsigned)SCREEN_TIMEOUTS[i], strings->seconds_short);
-    strcat(timeout_opts, buf);
-    if (i < num_timeouts - 1)
-      strcat(timeout_opts, "\n");
-    if (SCREEN_TIMEOUTS[i] == screenOffTimeout)
-      current_index = i;
-  }
-  lv_dropdown_set_options(timeout_dropdown, timeout_opts);
-  lv_dropdown_set_selected(timeout_dropdown, current_index);
-  lv_obj_set_width(timeout_dropdown, 70);
-  lv_obj_align_to(timeout_dropdown, lbl_timeout, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
-  lv_obj_add_event_cb(timeout_dropdown, settings_event_handler, LV_EVENT_VALUE_CHANGED, NULL);
-  lv_obj_set_style_text_font(timeout_dropdown, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_t* list_timeout = lv_dropdown_get_list(timeout_dropdown);
-  lv_obj_set_style_text_font(list_timeout, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-
-  // General tab contents
-  lv_obj_t* lbl_u = lv_label_create(tab_general);
-  lv_label_set_text(lbl_u, strings->use_fahrenheit);
-  lv_obj_set_style_text_font(lbl_u, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align(lbl_u, LV_ALIGN_TOP_LEFT, 0, 5);
-
-  unit_switch = lv_switch_create(tab_general);
-  lv_obj_set_size(unit_switch, 40, 20);
-  lv_obj_align_to(unit_switch, lbl_u, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
-  if (use_fahrenheit)
-    lv_obj_add_state(unit_switch, LV_STATE_CHECKED);
-  else
-    lv_obj_remove_state(unit_switch, LV_STATE_CHECKED);
-  lv_obj_add_event_cb(unit_switch, settings_event_handler, LV_EVENT_VALUE_CHANGED, NULL);
-
-  lv_obj_t* lbl_24hr = lv_label_create(tab_general);
-  lv_label_set_text(lbl_24hr, strings->use_24hr);
-  lv_obj_set_style_text_font(lbl_24hr, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_24hr, unit_switch, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
-
-  clock_24hr_switch = lv_switch_create(tab_general);
-  lv_obj_set_size(clock_24hr_switch, 40, 20);
-  lv_obj_align_to(clock_24hr_switch, lbl_24hr, LV_ALIGN_OUT_RIGHT_MID, 6, 0);
-  if (use_24_hour)
-    lv_obj_add_state(clock_24hr_switch, LV_STATE_CHECKED);
-  else
-    lv_obj_clear_state(clock_24hr_switch, LV_STATE_CHECKED);
-  lv_obj_add_event_cb(clock_24hr_switch, settings_event_handler, LV_EVENT_VALUE_CHANGED, NULL);
-
-  lv_obj_t* lbl_loc_l = lv_label_create(tab_general);
-  lv_label_set_text(lbl_loc_l, strings->location);
-  lv_obj_set_style_text_font(lbl_loc_l, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_loc_l, lbl_u, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 24);
-
-  lbl_loc = lv_label_create(tab_general);
-  lv_label_set_text(lbl_loc, location.c_str());
-  lv_label_set_long_mode(lbl_loc, LV_LABEL_LONG_SCROLL_CIRCULAR);
-  lv_obj_set_width(lbl_loc, 120);
-  lv_obj_set_style_text_font(lbl_loc, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_loc, lbl_loc_l, LV_ALIGN_OUT_RIGHT_MID, 5, 0);
-
-  lv_obj_t* lbl_lang = lv_label_create(tab_general);
-  lv_label_set_text(lbl_lang, strings->language_label);
-  lv_obj_set_style_text_font(lbl_lang, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(lbl_lang, lbl_loc_l, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 24);
-
-  language_dropdown = lv_dropdown_create(tab_general);
-  lv_dropdown_set_options(language_dropdown,
-                          "English\nEspañol\nDeutsch\nFrançais\nTürkçe\nSvenska\nItaliano");
-  lv_dropdown_set_selected(language_dropdown, current_language);
-  lv_obj_set_width(language_dropdown, 120);
-  lv_obj_set_style_text_font(language_dropdown, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_text_font(language_dropdown, get_font_12(), LV_PART_SELECTED | LV_STATE_DEFAULT);
-  lv_obj_t* list = lv_dropdown_get_list(language_dropdown);
-  lv_obj_set_style_text_font(list, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_align_to(language_dropdown, lbl_lang, LV_ALIGN_OUT_RIGHT_MID, 10, 0);
-  lv_obj_add_event_cb(language_dropdown, settings_event_handler, LV_EVENT_VALUE_CHANGED, NULL);
-
-  lv_obj_t* btn_change_loc = lv_btn_create(tab_general);
-  lv_obj_set_size(btn_change_loc, 90, 36);
-  lv_obj_align(btn_change_loc, LV_ALIGN_CENTER, 0, 60);
-  lv_obj_add_event_cb(btn_change_loc, change_location_event_cb, LV_EVENT_CLICKED, NULL);
-  lv_obj_t* lbl_chg = lv_label_create(btn_change_loc);
-  lv_label_set_text(lbl_chg, strings->location_btn);
-  lv_obj_set_style_text_font(lbl_chg, get_font_14(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_center(lbl_chg);
-
-  if (!kb)
-  {
-    kb = lv_keyboard_create(lv_scr_act());
-    lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER);
-    lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_event_cb(kb, kb_event_cb, LV_EVENT_READY, NULL);
-    lv_obj_add_event_cb(kb, kb_event_cb, LV_EVENT_CANCEL, NULL);
-  }
-
-  lv_obj_t* btn_reset = lv_btn_create(cont);
-  lv_obj_set_style_bg_color(btn_reset, lv_color_hex(0xFF8C00), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_color(btn_reset, lv_color_hex(0xE67600), LV_PART_MAIN | LV_STATE_PRESSED);
-  lv_obj_set_style_text_color(btn_reset, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_size(btn_reset, 90, 36);
-  lv_obj_align(btn_reset, LV_ALIGN_BOTTOM_LEFT, 6, -3);
-  lv_obj_add_event_cb(btn_reset, reset_wifi_event_handler, LV_EVENT_CLICKED, nullptr);
-  lv_obj_t* lbl_reset = lv_label_create(btn_reset);
-  lv_label_set_text(lbl_reset, strings->reset_wifi);
-  lv_obj_set_style_text_font(lbl_reset, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_center(lbl_reset);
-
-  btn_close_obj = lv_btn_create(cont);
-  lv_obj_set_style_bg_color(btn_close_obj, lv_palette_main(LV_PALETTE_RED),
-                            LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_style_bg_color(btn_close_obj, lv_palette_darken(LV_PALETTE_RED, 1),
-                            LV_PART_MAIN | LV_STATE_PRESSED);
-  lv_obj_set_style_text_color(btn_close_obj, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_set_size(btn_close_obj, 90, 36);
-  lv_obj_align(btn_close_obj, LV_ALIGN_BOTTOM_RIGHT, -6, -3);
-  lv_obj_add_event_cb(btn_close_obj, settings_event_handler, LV_EVENT_CLICKED, NULL);
-
-  lv_obj_t* lbl_btn = lv_label_create(btn_close_obj);
-  lv_label_set_text(lbl_btn, strings->close);
-  lv_obj_set_style_text_font(lbl_btn, get_font_12(), LV_PART_MAIN | LV_STATE_DEFAULT);
-  lv_obj_center(lbl_btn);
-}
-
-static void settings_event_handler(lv_event_t* e)
-{
-  lv_event_code_t code = lv_event_get_code(e);
-  lv_obj_t* tgt = (lv_obj_t*)lv_event_get_target(e);
-
-  if (settings_win &&
-      (code == LV_EVENT_CLICKED || code == LV_EVENT_VALUE_CHANGED || code == LV_EVENT_PRESSED))
-  {
-    reset_settings_timeout();
-  }
-
-  if (tgt == btn_close_obj && code == LV_EVENT_CLICKED)
-  {
-    prefs.putBool("useFahrenheit", use_fahrenheit);
-    prefs.putBool("use24Hour", use_24_hour);
-    prefs.putBool("useNightMode", use_night_mode);
-    prefs.putBool("useScreenOff", use_screen_off);
-    prefs.putUInt("language", current_language);
-
-    close_settings_window();
-    return;
-  }
-
-  if (tgt == unit_switch && code == LV_EVENT_VALUE_CHANGED)
-  {
-    use_fahrenheit = lv_obj_has_state(unit_switch, LV_STATE_CHECKED);
-  }
-
-  if (tgt == clock_24hr_switch && code == LV_EVENT_VALUE_CHANGED)
-  {
-    use_24_hour = lv_obj_has_state(clock_24hr_switch, LV_STATE_CHECKED);
-  }
-
-  if (tgt == night_mode_switch && code == LV_EVENT_VALUE_CHANGED)
-  {
-    use_night_mode = lv_obj_has_state(night_mode_switch, LV_STATE_CHECKED);
-  }
-
-  if (tgt == screen_off_switch && code == LV_EVENT_VALUE_CHANGED)
-  {
-    use_screen_off = lv_obj_has_state(screen_off_switch, LV_STATE_CHECKED);
-  }
-
-  if (tgt == timeout_dropdown && code == LV_EVENT_VALUE_CHANGED)
-  {
-    screenOffTimeout = SCREEN_TIMEOUTS[lv_dropdown_get_selected(timeout_dropdown)];
-    prefs.putUInt("scrOffTimeout", screenOffTimeout);
-  }
-
-  if (tgt == language_dropdown && code == LV_EVENT_VALUE_CHANGED)
-  {
-    Language new_language = (Language)lv_dropdown_get_selected(language_dropdown);
-    if (new_language == current_language)
-    {
-      return;  // no change, keep settings open and don't re-create UI
-    }
-
-    current_language = new_language;
-
-    // Save preferences and recreate UI with new language
-    prefs.putBool("useFahrenheit", use_fahrenheit);
-    prefs.putBool("use24Hour", use_24_hour);
-    prefs.putBool("useNightMode", use_night_mode);
-    prefs.putBool("useScreenOff", use_screen_off);
-    prefs.putUInt("language", current_language);
-
-    lv_keyboard_set_textarea(kb, nullptr);
-    lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
-
-    // Schedule a one-shot timer to rebuild the UI. This avoids LVGL
-    // re-entrancy problems where deleting windows while the dropdown
-    // is still processing can lead to inconsistent visual updates.
-    lv_timer_t* lang_timer = lv_timer_create(
-        [](lv_timer_t* t)
-        {
-          // Delete settings window if still present
-          if (settings_win)
-          {
-            lv_obj_del(settings_win);
-            settings_win = nullptr;
-          }
-
-          // Clean the screen and recreate main UI with the new language
-          lv_obj_clean(lv_scr_act());
-          create_ui();
-          fetch_and_update_weather();
-
-          // Remove the timer (one-shot)
-          lv_timer_del(t);
-        },
-        200, NULL);
-    lv_timer_set_repeat_count(lang_timer, 1);
-
-    return;
-  }
-}
-
-static void reset_settings_timeout()
-{
-  if (settings_win)
-  {
-    settings_opened_ms = millis();
-  }
-}
-
-static void close_settings_window()
-{
-  if (!settings_win)
-    return;
-
-  // Also close the location window if it's open
-  if (location_win)
-  {
-    lv_obj_del(location_win);
-    location_win = nullptr;
-  }
-
-  lv_keyboard_set_textarea(kb, nullptr);
-  lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
-  lv_obj_del(settings_win);
-  settings_win = nullptr;
-
-  settings_opened_ms = 0;
-  if (settings_timeout_timer)
-  {
-    lv_timer_del(settings_timeout_timer);
-    settings_timeout_timer = nullptr;
-  }
-}
-
-static void settings_interaction_cb(lv_event_t* e)
+static void create_reset_dialog(lv_event_t* e)
 {
   (void)e;
-  reset_settings_timeout();
+  lv_obj_t* panel = make_panel(settings_panel, tr().reset_wifi);
+  make_label(panel, tr().reset_confirmation, 10, 50, SCREEN_WIDTH - 20);
+  make_button(panel, tr().cancel, 10, 272, 92, close_panel_cb);
+  lv_obj_t* btn = make_button(panel, tr().reset, 112, 272, 118, reset_wifi_cb);
+  lv_obj_set_style_bg_color(btn, lv_color_hex(DANGER), 0);
+  lv_obj_set_style_text_color(btn, lv_color_white(), 0);
 }
 
-static void settings_timeout_callback(lv_timer_t* timer)
+// After the control has finished with its event, back on the page the change was made on
+static void rebuild_ui()
 {
-  (void)timer;
-  if (!settings_win)
+  lv_async_call(
+      [](void*)
+      {
+        apply_palette();
+        create_ui();
+        create_settings(PAGE_LOOK);
+      },
+      nullptr);
+}
+
+static void language_cb(lv_event_t* e)
+{
+  const Language lang = (Language)lv_dropdown_get_selected((lv_obj_t*)lv_event_get_target(e));
+  if (lang == current_language)
     return;
-
-  unsigned long now = millis();
-  if (screen_off_active ||
-      (settings_opened_ms != 0 && now - settings_opened_ms >= SETTINGS_MAX_DISPLAY_MS))
-  {
-    close_settings_window();
-  }
+  current_language = lang;
+  prefs.putUInt("language", lang);
+  rebuild_ui();
 }
 
-// Screen dimming functions implementation
-bool night_mode_should_be_active()
+static void style_cb(lv_event_t* e)
 {
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo))
-    return false;
-
-  if (!use_night_mode)
-    return false;
-
-  int hour = timeinfo.tm_hour;
-  return (hour >= NIGHT_MODE_START_HOUR || hour < NIGHT_MODE_END_HOUR);
+  const uint32_t style = picked(e);
+  if (style == style_id)
+    return;
+  style_id = style;
+  prefs.putUInt("style", style);
+  rebuild_ui();
 }
 
-void activate_night_mode()
+static void night_cb(lv_event_t* e)
 {
-  analogWrite(LCD_BACKLIGHT_PIN, prefs.getUInt("nightBrightness", 64));
-  night_mode_active = true;
+  use_night_mode = lv_obj_has_state((lv_obj_t*)lv_event_get_target(e), LV_STATE_CHECKED);
+  prefs.putBool("useNightMode", use_night_mode);
+  lv_obj_set_state((lv_obj_t*)lv_event_get_user_data(e), LV_STATE_DISABLED, !use_night_mode);
+  tick_cb(nullptr);
+  render_weather();
 }
 
-void deactivate_night_mode()
+static void timeout_cb(lv_event_t* e)
 {
-  analogWrite(LCD_BACKLIGHT_PIN, prefs.getUInt("dayBrightness", 128));
-  night_mode_active = false;
+  const uint32_t seconds = SCREEN_TIMEOUTS[picked(e)];
+  use_screen_off = seconds > 0;
+  prefs.putBool("useScreenOff", use_screen_off);
+  if (!use_screen_off)
+    return;
+  screen_off_timeout = seconds;
+  prefs.putUInt("scrOffTimeout", seconds);
 }
 
-inline void turn_screen_off()
+static void unit_cb(lv_event_t* e)
 {
-  analogWrite(LCD_BACKLIGHT_PIN, 0);
-  screen_off_active = true;
+  use_fahrenheit = picked(e);
+  prefs.putBool("useFahrenheit", use_fahrenheit);
+  render_weather();
 }
 
-void update_screen_behavior()
+static void clock_cb(lv_event_t* e)
 {
-  bool night_mode_time = night_mode_should_be_active();
+  use_24_hour = picked(e);
+  prefs.putBool("use24Hour", use_24_hour);
+  tick_cb(nullptr);
+  render_weather();
+}
 
-  unsigned long now = millis();
+static void page_cb(lv_event_t* e)
+{
+  create_settings((SettingsPage)(intptr_t)lv_event_get_user_data(e));
+}
 
-  if (night_mode_time && !night_mode_active)
-  {
-    activate_night_mode();
-  }
-  else if (!night_mode_time && night_mode_active)
-  {
-    deactivate_night_mode();
-  }
+static const char* wifi_state()
+{
+  return WiFi.status() == WL_CONNECTED ? tr().connected : tr().not_connected;
+}
 
+static Text night_hours()
+{
+  Text t;
+  snprintf(t.s, sizeof(t.s), tr().hours_fmt, hour_text(NIGHT_MODE_START_HOUR).s,
+           hour_text(NIGHT_MODE_END_HOUR).s);
+  return t;
+}
+
+static int percent(uint32_t brightness) { return LV_MAX(1, (brightness * 100 + 127) / 255); }
+
+static void make_summary(lv_obj_t* home, SettingsPage page, const char* values)
+{
+  lv_obj_t* row = make_box(home, 0, (page - 1) * 53, SCREEN_WIDTH, 53);
+  lv_obj_add_style(row, &st_raised, LV_STATE_PRESSED);
+  lv_obj_add_event_cb(row, page_cb, LV_EVENT_CLICKED, (void*)(intptr_t)page);
+  make_label(row, tr().settings_pages[page - 1], 10, 6);
+  lv_obj_t* lbl = make_label(row, values, 10, 27);
+  lv_obj_add_style(lbl, &st_placeholder, 0);
+  fit_label(lbl, SCREEN_WIDTH - 38);
+  lbl = make_label(row, LV_SYMBOL_RIGHT, SCREEN_WIDTH - 20, 17);
+  lv_obj_add_style(lbl, &st_placeholder, 0);
+  lv_obj_add_style(make_box(row, 10, 52, SCREEN_WIDTH - 20, 1), &st_raised, 0);
+}
+
+static void create_home(lv_obj_t* page)
+{
+  char text[96];
+  int len = snprintf(text, sizeof(text), "%d%%", percent(day_brightness));
   if (use_screen_off)
   {
-    if (!screen_off_active && !temp_screen_wakeup_active)
-    {
-      if (now - last_interaction_ms >= screenOffTimeout * 1000UL)
-      {
-        turn_screen_off();
-      }
-    }
+    snprintf(text + len, sizeof(text) - len, ", %s %u %s", tr().turn_off_after,
+             (unsigned)screen_off_timeout, tr().seconds_short);
+    text[len + 2] = tolower(text[len + 2]);
   }
+  make_summary(page, PAGE_SCREEN, text);
 
-  if (settings_win && screen_off_active)
-  {
-    close_settings_window();
-  }
+  snprintf(text, sizeof(text), "%d%%, %s", percent(night_brightness), night_hours().s);
+  make_summary(page, PAGE_NIGHT, use_night_mode ? text : tr().off);
+
+  // Without the region, which would push the units out
+  snprintf(text, sizeof(text), "%.*s, %s, %s", (int)strcspn(location.c_str(), ","),
+           location.c_str(), list_item(UNIT_NAMES, use_fahrenheit).s, use_24_hour ? "24h" : "12h");
+  make_summary(page, PAGE_WEATHER, text);
+
+  snprintf(text, sizeof(text), "%s, %s", list_item(tr().style_names, style_id).s,
+           list_item(LANGUAGE_NAMES, current_language).s);
+  make_summary(page, PAGE_LOOK, text);
+
+  make_summary(page, PAGE_WIFI, wifi_state());
 }
 
-void handle_temp_screen_wakeup_timeout(lv_timer_t* timer)
+static void create_screen_page(lv_obj_t* page)
 {
-  if (temp_screen_wakeup_active)
+  make_brightness(page, tr().day_brightness, 48, &brightness_day, 255);
+  make_label(page, tr().turn_off_after, 10, 122);
+  char options[64];
+  int len = snprintf(options, sizeof(options), "%s", tr().never);
+  int selected = 0;
+  for (int i = 1; i < NUM_TIMEOUTS; i++)
   {
-    temp_screen_wakeup_active = false;
-    update_screen_behavior();
+    len += snprintf(options + len, sizeof(options) - len, "\n%u %s", SCREEN_TIMEOUTS[i],
+                    tr().seconds_short);
+    if (use_screen_off && SCREEN_TIMEOUTS[i] == screen_off_timeout)
+      selected = i;
   }
-
-  if (temp_screen_wakeup_timer)
-  {
-    lv_timer_del(temp_screen_wakeup_timer);
-    temp_screen_wakeup_timer = nullptr;
-  }
+  make_choice(page, 146, options, NUM_TIMEOUTS, 3, selected, timeout_cb);
 }
 
-void do_geocode_query(const char* q)
+static void create_night_page(lv_obj_t* page)
 {
-  geoDoc.clear();
-  String url =
-      String("https://geocoding-api.open-meteo.com/v1/search?name=") + urlencode(q) + "&count=15";
+  lv_obj_t* slider = make_brightness(page, tr().night_brightness, 102, &brightness_night, 128);
+  lv_obj_set_state(slider, LV_STATE_DISABLED, !use_night_mode);
+  make_label(page, tr().use_night_mode, 10, 56);
+  lv_obj_t* sw = lv_switch_create(page);
+  lv_obj_set_pos(sw, SCREEN_WIDTH - 56, 53);
+  lv_obj_set_size(sw, 46, 24);
+  lv_obj_set_ext_click_area(sw, 9);
+  lv_obj_set_state(sw, LV_STATE_CHECKED, use_night_mode);
+  lv_obj_add_event_cb(sw, night_cb, LV_EVENT_VALUE_CHANGED, slider);
+  lv_obj_add_style(make_label(page, night_hours().s, 10, 174), &st_placeholder, 0);
+}
 
-  HTTPClient http;
-  http.begin(url);
-  if (http.GET() == HTTP_CODE_OK)
+static void create_weather_page(lv_obj_t* page)
+{
+  make_label(page, tr().location, 10, 42);
+  lv_obj_t* btn =
+      make_button(page, location.c_str(), 10, 64, SCREEN_WIDTH - 20, create_location_dialog);
+  fit_label(lv_obj_get_child(btn, 0), SCREEN_WIDTH - 44);
+  make_label(page, tr().temperature, 10, 114);
+  make_choice(page, 136, UNIT_NAMES, 2, 2, use_fahrenheit, unit_cb);
+  make_label(page, tr().clock, 10, 186);
+  make_choice(page, 208, "12h\n24h", 2, 2, use_24_hour, clock_cb);
+}
+
+static void create_look_page(lv_obj_t* page)
+{
+  make_label(page, tr().style, 10, 42);
+  make_choice(page, 64, tr().style_names, STYLE_COUNT, 2, style_id, style_cb);
+  make_label(page, tr().language_label, 10, 215);
+  lv_obj_t* dd = make_dropdown(page, 128, LANGUAGE_NAMES, current_language, language_cb);
+  lv_obj_set_pos(dd, SCREEN_WIDTH - 138, 206);
+}
+
+static void create_wifi_page(lv_obj_t* page)
+{
+  make_label(page, wifi_state(), 10, 50);
+  make_button(page, tr().reset_wifi, 10, 84, SCREEN_WIDTH - 20, create_reset_dialog);
+}
+
+static void create_settings(SettingsPage page)
+{
+  static void (*const CREATE[PAGE_COUNT])(lv_obj_t*) = {create_home,       create_screen_page,
+                                                        create_night_page, create_weather_page,
+                                                        create_look_page,  create_wifi_page};
+  close_settings();
+  if (page == PAGE_HOME)
   {
-    Serial.println("Completed location search at open-meteo: " + url);
-    auto err = deserializeJson(geoDoc, http.getString());
-    if (!err)
-    {
-      geoResults = geoDoc["results"].as<JsonArray>();
-      populate_results_dropdown();
-    }
-    else
-    {
-      Serial.println("Failed to parse search response from open-meteo: " + url);
-    }
+    settings_panel = make_panel(lv_screen_active(), nullptr);
   }
   else
   {
-    Serial.println("Failed location search at open-meteo: " + url);
+    char title[48];
+    snprintf(title, sizeof(title), LV_SYMBOL_LEFT "  %s", tr().settings_pages[page - 1]);
+    settings_panel = make_panel(lv_screen_active(), title);
+    lv_obj_t* header = lv_obj_get_child(settings_panel, 0);
+    lv_obj_set_ext_click_area(header, 6);
+    lv_obj_add_event_cb(header, page_cb, LV_EVENT_CLICKED, (void*)PAGE_HOME);
   }
-  http.end();
+  lv_obj_set_user_data(settings_panel, (void*)(intptr_t)page);  // the simulator restyles any page
+  CREATE[page](settings_panel);
+  make_button(settings_panel, tr().close, 10, 272, SCREEN_WIDTH - 20, close_settings_cb, true);
 }
 
-void fetch_and_update_weather()
+// ---------------------------------------------------------------- backlight, clock, touch
+
+static void apply_backlight()
+{
+  analogWrite(LCD_BACKLIGHT_PIN,
+              screen_off_active ? 0 : (night_mode_active ? night_brightness : day_brightness));
+}
+
+// The strip with the clock and the Wi-Fi bars
+static void invalidate_status()
+{
+  const lv_area_t strip = {0, 0, SCREEN_WIDTH - 1, STYLES[style_id].status_h - 1};
+  lv_obj_invalidate_area(main_view, &strip);
+}
+
+// Once a second. Every step redraws only what changed.
+static void tick_cb(lv_timer_t* timer)
+{
+  (void)timer;
+  struct tm now;
+  const bool have_time = getLocalTime(&now, 0);  // the default would block for 5 s before NTP
+
+  const bool night = use_night_mode && have_time &&
+                     (now.tm_hour >= NIGHT_MODE_START_HOUR || now.tm_hour < NIGHT_MODE_END_HOUR);
+  if (night != night_mode_active)
+  {
+    night_mode_active = night;
+    apply_palette();
+    apply_backlight();
+  }
+
+  const uint32_t idle_ms = millis() - last_interaction_ms;
+  if (use_screen_off && !screen_off_active && idle_ms >= screen_off_timeout * 1000)
+  {
+    screen_off_active = true;
+    apply_backlight();
+  }
+  if (screen_off_active || idle_ms >= SETTINGS_TIMEOUT_MS)
+    close_settings();
+
+  if (!main_view)
+    return;
+  update_texts();
+
+  int8_t level = -1;
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    const int rssi = WiFi.RSSI();
+    level = rssi >= -50 ? 4 : rssi >= -60 ? 3 : rssi >= -70 ? 2 : rssi >= -80 ? 1 : 0;
+  }
+  if (level != wifi_level)
+  {
+    wifi_level = level;
+    invalidate_status();
+  }
+
+  if (!have_time)
+    return;
+  char buf[sizeof(clock_text)];
+  const char* day = tr().weekdays[now.tm_wday];
+  if (use_24_hour)
+    snprintf(buf, sizeof(buf), "%s %02d:%02d", day, now.tm_hour, now.tm_min);
+  else
+    snprintf(buf, sizeof(buf), "%s %d:%02d%s", day, now.tm_hour % 12 ? now.tm_hour % 12 : 12,
+             now.tm_min, now.tm_hour < 12 ? tr().am : tr().pm);
+  if (strcmp(buf, clock_text) == 0)
+    return;
+  strcpy(clock_text, buf);
+  invalidate_status();
+}
+
+// Returns while the pixels are still on their way, so the next strip is drawn meanwhile
+static void flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* pixels)
+{
+  const int w = lv_area_get_width(area), h = lv_area_get_height(area);
+  tft.dmaWait();  // for the other buffer, which LVGL draws in next
+  tft.setAddrWindow(area->x1, area->y1, w, h);
+  tft.pushPixelsDMA((uint16_t*)pixels, w * h);
+  lv_display_flush_ready(disp);
+}
+
+static void touchscreen_read(lv_indev_t* indev, lv_indev_data_t* data)
+{
+  (void)indev;
+  data->state = LV_INDEV_STATE_RELEASED;
+  if (!touchscreen.tirqTouched() || !touchscreen.touched())
+    return;
+  if (millis() - woke_ms < WAKE_IGNORE_MS)
+    return;
+
+  last_interaction_ms = millis();
+  if (screen_off_active)
+  {
+    // This touch only wakes the screen; ignore the rest of it
+    screen_off_active = false;
+    apply_backlight();
+    woke_ms = millis();
+    return;
+  }
+
+  const TS_Point p = touchscreen.getPoint();
+  data->point.x = map(p.x, 200, 3700, 1, SCREEN_WIDTH);
+  data->point.y = map(p.y, 240, 3800, 1, SCREEN_HEIGHT);
+  data->state = LV_INDEV_STATE_PRESSED;
+}
+
+// ---------------------------------------------------------------- weather
+
+static int day_of_week(int y, int m, int d)
+{
+  static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+  if (m < 3)
+    y -= 1;
+  return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+}
+
+static bool fetch_weather()
 {
   if (WiFi.status() != WL_CONNECTED)
   {
     Serial.println("WiFi no longer connected. Attempting to reconnect...");
-    WiFi.disconnect();
-    WiFiManager wm;
-    wm.autoConnect(DEFAULT_CAPTIVE_SSID);
-    delay(1000);
-    if (WiFi.status() != WL_CONNECTED)
-    {
-      Serial.println("WiFi connection still unavailable.");
-      return;
-    }
-    Serial.println("WiFi connection reestablished.");
+    WiFi.reconnect();  // does not block; the retry interval picks up the result
+    return false;
   }
 
-  String url = String("http://api.open-meteo.com/v1/forecast?latitude=") + latitude +
-               "&longitude=" + longitude +
-               "&current=temperature_2m,apparent_temperature,is_day,weather_code" +
-               "&daily=temperature_2m_min,temperature_2m_max,weather_code" +
-               "&hourly=temperature_2m,precipitation_probability,is_day,weather_code" +
-               "&forecast_hours=7" + "&timezone=auto";
+  const String url = String("http://api.open-meteo.com/v1/forecast?latitude=") + latitude +
+                     "&longitude=" + longitude +
+                     "&current=temperature_2m,apparent_temperature,is_day,weather_code"
+                     "&daily=temperature_2m_min,temperature_2m_max,weather_code"
+                     "&hourly=temperature_2m,precipitation_probability,is_day,weather_code"
+                     "&forecast_hours=7&timezone=auto";
+  JsonDocument filter;
+  filter["utc_offset_seconds"] = filter["current"] = filter["daily"] = filter["hourly"] = true;
+  JsonDocument doc;
+  if (!fetch_json(url, doc, filter))
+    return false;
 
-  HTTPClient http;
-  http.begin(url);
+  configTime(doc["utc_offset_seconds"].as<int>(), 0, "pool.ntp.org", "time.nist.gov");
 
-  if (http.GET() == HTTP_CODE_OK)
+  JsonObject current = doc["current"];
+  JsonObject daily = doc["daily"];
+  JsonObject hourly = doc["hourly"];
+  if (current.isNull() || daily["time"].size() < 7 || hourly["time"].size() < 7)
   {
-    Serial.println("Updated weather from open-meteo: " + url);
-    String payload = http.getString();
-    DynamicJsonDocument doc(32 * 1024);
-
-    if (deserializeJson(doc, payload) == DeserializationError::Ok)
-    {
-      float t_now = doc["current"]["temperature_2m"].as<float>();
-      float t_ap = doc["current"]["apparent_temperature"].as<float>();
-      int code_now = doc["current"]["weather_code"].as<int>();
-      int is_day = doc["current"]["is_day"].as<int>();
-
-      if (use_fahrenheit)
-      {
-        t_now = t_now * 9.0 / 5.0 + 32.0;
-        t_ap = t_ap * 9.0 / 5.0 + 32.0;
-      }
-      const LocalizedStrings* strings = get_strings(current_language);
-
-      int utc_offset_seconds = doc["utc_offset_seconds"].as<int>();
-      configTime(utc_offset_seconds, 0, "pool.ntp.org", "time.nist.gov");
-      Serial.print("Updating time from NTP with UTC offset: ");
-      Serial.println(utc_offset_seconds);
-
-      // Skip UI updates if the main screen hasn't been built yet
-      if (lbl_today_temp == nullptr)
-      {
-        http.end();
-        return;
-      }
-
-      char unit = use_fahrenheit ? 'F' : 'C';
-      lv_label_set_text_fmt(lbl_today_temp, "%.0f°%c", t_now, unit);
-      lv_label_set_text_fmt(lbl_today_feels_like, "%s %.0f°%c", strings->feels_like_temp, t_ap,
-                            unit);
-      lv_img_set_src(img_today_icon, choose_image(code_now, is_day));
-
-      JsonArray times = doc["daily"]["time"].as<JsonArray>();
-      JsonArray tmin = doc["daily"]["temperature_2m_min"].as<JsonArray>();
-      JsonArray tmax = doc["daily"]["temperature_2m_max"].as<JsonArray>();
-      JsonArray weather_codes = doc["daily"]["weather_code"].as<JsonArray>();
-
-      for (int i = 0; i < 7; i++)
-      {
-        const char* date = times[i];
-        int year = atoi(date + 0);
-        int mon = atoi(date + 5);
-        int dayd = atoi(date + 8);
-        int dow = day_of_week(year, mon, dayd);
-        const char* dayStr =
-            (i == 0 && current_language != LANG_FR) ? strings->today : strings->weekdays[dow];
-
-        float mn = tmin[i].as<float>();
-        float mx = tmax[i].as<float>();
-        if (use_fahrenheit)
-        {
-          mn = mn * 9.0 / 5.0 + 32.0;
-          mx = mx * 9.0 / 5.0 + 32.0;
-        }
-
-        lv_label_set_text_fmt(lbl_daily_day[i], "%s", dayStr);
-        lv_label_set_text_fmt(lbl_daily_high[i], "%.0f°%c", mx, unit);
-        lv_label_set_text_fmt(lbl_daily_low[i], "%.0f°%c", mn, unit);
-        lv_img_set_src(img_daily[i],
-                       choose_icon(weather_codes[i].as<int>(), (i == 0) ? is_day : 1));
-      }
-
-      JsonArray hours = doc["hourly"]["time"].as<JsonArray>();
-      JsonArray hourly_temps = doc["hourly"]["temperature_2m"].as<JsonArray>();
-      JsonArray precipitation_probabilities =
-          doc["hourly"]["precipitation_probability"].as<JsonArray>();
-      JsonArray hourly_weather_codes = doc["hourly"]["weather_code"].as<JsonArray>();
-      JsonArray hourly_is_day = doc["hourly"]["is_day"].as<JsonArray>();
-
-      for (int i = 0; i < 7; i++)
-      {
-        const char* date = hours[i];  // "YYYY-MM-DD"
-        int hour = atoi(date + 11);
-        int minute = atoi(date + 14);
-        String hour_name = hour_of_day(hour);
-
-        float precipitation_probability = precipitation_probabilities[i].as<float>();
-        float temp = hourly_temps[i].as<float>();
-        if (use_fahrenheit)
-        {
-          temp = temp * 9.0 / 5.0 + 32.0;
-        }
-
-        if (i == 0 && current_language != LANG_FR)
-        {
-          lv_label_set_text(lbl_hourly[i], strings->now);
-        }
-        else
-        {
-          lv_label_set_text(lbl_hourly[i], hour_name.c_str());
-        }
-        lv_label_set_text_fmt(lbl_precipitation_probability[i], "%.0f%%",
-                              precipitation_probability);
-        lv_label_set_text_fmt(lbl_hourly_temp[i], "%.0f°%c", temp, unit);
-        lv_img_set_src(img_hourly[i],
-                       choose_icon(hourly_weather_codes[i].as<int>(), hourly_is_day[i].as<int>()));
-      }
-    }
-    else
-    {
-      Serial.println("JSON parse failed on result from " + url);
-    }
+    Serial.println("Incomplete forecast from " + url);
+    return false;
   }
-  else
+
+  weather.temp = current["temperature_2m"];
+  weather.feels_like = current["apparent_temperature"];
+  weather.code = current["weather_code"];
+  weather.is_day = current["is_day"].as<int>();
+  for (int i = 0; i < 7; i++)
   {
-    Serial.println("HTTP GET failed at " + url);
+    const char* date = daily["time"][i] | "2000-01-01";  // "YYYY-MM-DD"
+    weather.daily[i].when = day_of_week(atoi(date), atoi(date + 5), atoi(date + 8));
+    weather.daily[i].code = daily["weather_code"][i];
+    weather.daily[i].is_day = i > 0 || weather.is_day;
+    weather.daily[i].left = daily["temperature_2m_min"][i];
+    weather.daily[i].temp = daily["temperature_2m_max"][i];
+
+    const char* hour = hourly["time"][i] | "2000-01-01T00:00";  // "YYYY-MM-DDTHH:MM"
+    weather.hourly[i].when = atoi(hour + 11);
+    weather.hourly[i].code = hourly["weather_code"][i];
+    weather.hourly[i].is_day = hourly["is_day"][i].as<int>();
+    weather.hourly[i].left = hourly["precipitation_probability"][i];
+    weather.hourly[i].temp = hourly["temperature_2m"][i];
   }
-  http.end();
+  weather.valid = true;
+  last_weather_ok_ms = millis();
+  Serial.println("Updated weather from open-meteo: " + url);
+  return true;
 }
 
-const lv_img_dsc_t* choose_image(int code, int is_day)
+static void fetch_and_update_weather()
 {
-  switch (code)
+  weather_failed = !fetch_weather();
+  last_fetch_ms = millis();
+
+  static bool hint_shown = false;  // once per boot
+  if (weather.valid && !hint_shown)
   {
-    // Clear sky
-    case 0:
-      return is_day ? &image_sunny : &image_clear_night;
+    hint_shown = true;
+    hint_shows = true;
+    lv_timer_create(hint_cb, HINT_MS, NULL);
+  }
+  render_weather();
+}
 
-    // Mainly clear
-    case 1:
-      return is_day ? &image_mostly_sunny : &image_mostly_clear_night;
+// ---------------------------------------------------------------- setup and loop
 
-    // Partly cloudy
-    case 2:
-      return is_day ? &image_partly_cloudy : &image_partly_cloudy_night;
-
-    // Overcast
-    case 3:
-      return &image_cloudy;
-
-    // Fog / mist
-    case 45:
-    case 48:
-      return &image_haze_fog_dust_smoke;
-
-    // Drizzle (light → dense)
-    case 51:
-    case 53:
-    case 55:
-      return &image_drizzle;
-
-    // Freezing drizzle
-    case 56:
-    case 57:
-      return &image_sleet_hail;
-
-    // Rain: slight showers
-    case 61:
-      return is_day ? &image_scattered_showers_day : &image_scattered_showers_night;
-
-    // Rain: moderate
-    case 63:
-      return &image_showers_rain;
-
-    // Rain: heavy
-    case 65:
-      return &image_heavy_rain;
-
-    // Freezing rain
-    case 66:
-    case 67:
-      return &image_wintry_mix_rain_snow;
-
-    // Snow fall (light, moderate, heavy) & snow showers (light)
-    case 71:
-    case 73:
-    case 75:
-    case 85:
-      return &image_snow_showers_snow;
-
-    // Snow grains
-    case 77:
-      return &image_flurries;
-
-    // Rain showers (slight → moderate)
-    case 80:
-    case 81:
-      return is_day ? &image_scattered_showers_day : &image_scattered_showers_night;
-
-    // Rain showers: violent
-    case 82:
-      return &image_heavy_rain;
-
-    // Heavy snow showers
-    case 86:
-      return &image_heavy_snow;
-
-    // Thunderstorm (light)
-    case 95:
-      return is_day ? &image_isolated_scattered_tstorms_day
-                    : &image_isolated_scattered_tstorms_night;
-
-    // Thunderstorm with hail
-    case 96:
-    case 99:
-      return &image_strong_tstorms;
-
-    // Fallback for any other code
-    default:
-      return is_day ? &image_mostly_cloudy_day : &image_mostly_cloudy_night;
+static void run_ui(uint32_t ms)
+{
+  const uint32_t start = millis();
+  while (millis() - start < ms)
+  {
+    lv_timer_handler();
+    delay(5);
   }
 }
 
-const lv_img_dsc_t* choose_icon(int code, int is_day)
+static void ap_mode_cb(WiFiManager* wm)
 {
-  switch (code)
-  {
-    // Clear sky
-    case 0:
-      return is_day ? &icon_sunny : &icon_clear_night;
+  (void)wm;
+  show_wifi_setup_screen();
+  run_ui(100);
+}
 
-    // Mainly clear
-    case 1:
-      return is_day ? &icon_mostly_sunny : &icon_mostly_clear_night;
+static void connect_wifi()
+{
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(true);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin();  // saved credentials
 
-    // Partly cloudy
-    case 2:
-      return is_day ? &icon_partly_cloudy : &icon_partly_cloudy_night;
+  const uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 8000) run_ui(50);
+  if (WiFi.status() == WL_CONNECTED)
+    return;
 
-    // Overcast
-    case 3:
-      return &icon_cloudy;
+  WiFiManager wm;
+  wm.setAPCallback(ap_mode_cb);
+  // A configured device whose router is down moves on and reconnects later. A new one has nothing
+  // else to do, so its setup portal stays up.
+  if (wm.getWiFiIsSaved())
+    wm.setTimeout(180);
+  wm.autoConnect(DEFAULT_CAPTIVE_SSID);
+}
 
-    // Fog / mist
-    case 45:
-    case 48:
-      return &icon_haze_fog_dust_smoke;
+void setup()
+{
+  Serial.begin(115200);
+  pinMode(LCD_BACKLIGHT_PIN, OUTPUT);
+  analogWrite(LCD_BACKLIGHT_PIN, 0);
 
-    // Drizzle (light → dense)
-    case 51:
-    case 53:
-    case 55:
-      return &icon_drizzle;
+  touchscreenSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  touchscreen.begin(touchscreenSPI);
+  touchscreen.setRotation(0);
 
-    // Freezing drizzle
-    case 56:
-    case 57:
-      return &icon_sleet_hail;
+  prefs.begin("weather", false);
+  strlcpy(latitude, prefs.getString("latitude", LATITUDE_DEFAULT).c_str(), sizeof(latitude));
+  strlcpy(longitude, prefs.getString("longitude", LONGITUDE_DEFAULT).c_str(), sizeof(longitude));
+  location = prefs.getString("location", LOCATION_DEFAULT);
+  use_fahrenheit = prefs.getBool("useFahrenheit", false);
+  use_24_hour = prefs.getBool("use24Hour", false);
+  use_night_mode = prefs.getBool("useNightMode", false);
+  use_screen_off = prefs.getBool("useScreenOff", false);
+  day_brightness = prefs.getUInt("dayBrightness", day_brightness);
+  night_brightness = prefs.getUInt("nightBrightness", night_brightness);
+  screen_off_timeout = prefs.getUInt("scrOffTimeout", screen_off_timeout);
+  const uint32_t lang = prefs.getUInt("language", LANG_EN);
+  current_language = lang < LANG_COUNT ? (Language)lang : LANG_EN;
+  style_id = prefs.getUInt("style", STYLE_SKY);
+  if (style_id >= STYLE_COUNT)
+    style_id = STYLE_SKY;
 
-    // Rain: slight showers
-    case 61:
-      return is_day ? &icon_scattered_showers_day : &icon_scattered_showers_night;
+  lv_init();
+  lv_tick_set_cb([]() -> uint32_t { return millis(); });
+  tft.begin();
+  tft.setSwapBytes(true);
+  tft.initDMA();
+  tft.startWrite();  // for good: nothing else is on this bus
+  lv_display_t* disp = lv_display_create(SCREEN_WIDTH, SCREEN_HEIGHT);
+  lv_display_set_flush_cb(disp, flush_cb);
+  lv_display_set_buffers(disp, draw_bufs[0], draw_bufs[1], sizeof(draw_bufs[0]),
+                         LV_DISPLAY_RENDER_MODE_PARTIAL);
+  init_theme(disp);
+  lv_obj_add_style(lv_screen_active(), &st_ground, 0);  // created before the theme
+  lv_indev_t* indev = lv_indev_create();
+  lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+  lv_indev_set_read_cb(indev, touchscreen_read);
 
-    // Rain: moderate
-    case 63:
-      return &icon_showers_rain;
+  show_loading_screen(tr().wifi_connecting, true);
+  lv_refr_now(disp);  // paint before the backlight comes on
+  apply_backlight();
+  connect_wifi();
 
-    // Rain: heavy
-    case 65:
-      return &icon_heavy_rain;
+  show_loading_screen(tr().weather_updating, false);
+  lv_refr_now(disp);  // the fetch blocks
+  fetch_and_update_weather();
 
-    // Freezing rain
-    case 66:
-    case 67:
-      return &icon_wintry_mix_rain_snow;
+  last_interaction_ms = millis();
+  create_ui();
+  lv_timer_create(tick_cb, 1000, NULL);
+}
 
-    // Snow fall (light, moderate, heavy) & snow showers (light)
-    case 71:
-    case 73:
-    case 75:
-    case 85:
-      return &icon_snow_showers_snow;
+void loop()
+{
+  if (millis() - last_fetch_ms >=
+      (weather_failed ? WEATHER_RETRY_INTERVAL : WEATHER_UPDATE_INTERVAL))
+    fetch_and_update_weather();
 
-    // Snow grains
-    case 77:
-      return &icon_flurries;
-
-    // Rain showers (slight → moderate)
-    case 80:
-    case 81:
-      return is_day ? &icon_scattered_showers_day : &icon_scattered_showers_night;
-
-    // Rain showers: violent
-    case 82:
-      return &icon_heavy_rain;
-
-    // Heavy snow showers
-    case 86:
-      return &icon_heavy_snow;
-
-    // Thunderstorm (light)
-    case 95:
-      return is_day ? &icon_isolated_scattered_tstorms_day : &icon_isolated_scattered_tstorms_night;
-
-    // Thunderstorm with hail
-    case 96:
-    case 99:
-      return &icon_strong_tstorms;
-
-    // Fallback for any other code
-    default:
-      return is_day ? &icon_mostly_cloudy_day : &icon_mostly_cloudy_night;
-  }
+  // Sleep until LVGL has something to do, but keep polling touch responsively
+  const uint32_t idle_ms = lv_timer_handler();  // LV_CLAMP would call it up to four times
+  delay(LV_CLAMP(1, idle_ms, 10));
 }
